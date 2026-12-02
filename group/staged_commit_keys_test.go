@@ -241,8 +241,8 @@ func TestRejectedCommitKeepsOwnUpdateLeafKey(t *testing.T) {
 }
 
 // TestFailedCommitLeavesNoStagedKeys checks that a Commit that fails after its UpdatePath is built leaves no
-// staged key. The PreSharedKey proposal names a PSK that is not loaded, so the failure comes after the path keys
-// are derived. The failed Commit must leave no staged leaf key and no path key behind. Charlie's later Commit
+// staged key. The PSK store succeeds during proposal selection, then fails when the key schedule resolves it.
+// The failed Commit must leave no staged leaf key and no path key behind. Charlie's later Commit
 // must still be processed by alice, who is in the middle of the path that Charlie encrypts to.
 func TestFailedCommitLeavesNoStagedKeys(t *testing.T) {
 	alice := newJoinTestMember(t, "Alice")
@@ -260,12 +260,14 @@ func TestFailedCommitLeavesNoStagedKeys(t *testing.T) {
 	receiveCommitFrom(t, ag, "Alice", bobAC, bg.ownLeafIndex)
 	receiveCommitFrom(t, cg, "Charlie", bobAC, bg.ownLeafIndex)
 
-	pskProp := NewPreSharedKeyProposal(1, []byte("unloaded-psk"))
+	ag.PSKStore = &failSecondPSKRead{}
+	pskProp := NewPreSharedKeyProposal(1, []byte("temporarily-available-psk"))
 	pskProp.PreSharedKey.PskID.Nonce = bytes.Repeat([]byte{0x5a}, 32)
 	ag.proposals.AddProposal(pskProp, ag.ownLeafIndex)
 	if _, err := ag.Commit(alice.sig, alice.sig.PublicKey(), nil); err == nil {
-		t.Fatal("SETUP: a Commit with an unloaded PSK succeeded")
+		t.Fatal("Commit succeeded after the PSK became unavailable")
 	}
+	ag.PSKStore = nil
 	if ag.pendingLeafKey != nil {
 		t.Error("a failed Commit left its staged leaf key in the group")
 	}
@@ -375,4 +377,15 @@ func TestDiscardedCommitCannotBeMerged(t *testing.T) {
 	ac := commitAndMerge(t, ag, alice)
 	receiveCommitFrom(t, bg, "Bob", ac, ag.ownLeafIndex)
 	assertSameExport(t, ag, bg)
+}
+
+// failSecondPSKRead resolves a PSK during proposal selection and fails during key derivation.
+type failSecondPSKRead struct{ calls int }
+
+func (p *failSecondPSKRead) GetPSK(_ []byte) ([]byte, error) {
+	p.calls++
+	if p.calls == 1 {
+		return bytes.Repeat([]byte{0x42}, 32), nil
+	}
+	return nil, errors.New("PSK no longer available")
 }

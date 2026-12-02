@@ -2865,54 +2865,53 @@ func (g *Group) collectPSKsFromProposals(proposals []*Proposal) ([]schedule.Psk,
 		if proposal.Type != ProposalTypePreSharedKey || proposal.PreSharedKey == nil {
 			continue
 		}
-		pid := proposal.PreSharedKey.PskID
-		var (
-			pskBytes []byte
-			err      error
-			ok       bool
-		)
-		if pid.PskType == 2 { // Resumption PSK
-			resumptionKey := ResumptionPskCacheKey(pid.PskGroupID, pid.PskEpoch)
-			pskBytes, ok = g.cachedPsk(resumptionKey)
-			if !ok {
-				if g.PSKStore != nil {
-					pskBytes, err = NewPSKResolver(g.PSKStore).ResolvePSK(&pid)
-					if err != nil {
-						return nil, fmt.Errorf("resolving resumption PSK: %w", err)
-					}
-				} else {
-					return nil, fmt.Errorf("missing resumption PSK for group=%x epoch=%d", pid.PskGroupID, pid.PskEpoch)
-				}
-			}
-			psks = append(psks, schedule.Psk{
-				Psk:        pskBytes,
-				PskID:      pid.ID,
-				PskNonce:   pid.Nonce,
-				PskType:    schedule.PskType(pid.PskType),
-				Usage:      pid.Usage,
-				PskGroupID: pid.PskGroupID,
-				PskEpoch:   pid.PskEpoch,
-			})
-		} else { // External or Branch PSK
-			pskBytes, ok = g.cachedPsk(string(pid.ID))
-			if !ok && g.PSKStore != nil {
-				pskBytes, err = g.PSKStore.GetPSK(pid.ID)
-				if err != nil {
-					return nil, fmt.Errorf("resolving PSK from store: %w", err)
-				}
-			} else if !ok {
-				return nil, fmt.Errorf("missing PSK for proposal: %x", pid.ID)
-			}
-			psks = append(psks, schedule.Psk{
-				Psk:      pskBytes,
-				PskID:    pid.ID,
-				PskNonce: pid.Nonce,
-				PskType:  schedule.PskType(pid.PskType),
-				Usage:    pid.Usage,
-			})
+		pid := &proposal.PreSharedKey.PskID
+		pskBytes, err := g.resolveProposalPSK(pid)
+		if err != nil {
+			return nil, err
 		}
+		psk := schedule.Psk{
+			Psk:      pskBytes,
+			PskID:    pid.ID,
+			PskNonce: pid.Nonce,
+			PskType:  schedule.PskType(pid.PskType),
+			Usage:    pid.Usage,
+		}
+		if psk.PskType == schedule.PskTypeResumption {
+			psk.PskGroupID = pid.PskGroupID
+			psk.PskEpoch = pid.PskEpoch
+		}
+		psks = append(psks, psk)
 	}
 	return psks, nil
+}
+
+func (g *Group) resolveProposalPSK(pid *PskID) ([]byte, error) {
+	if schedule.PskType(pid.PskType) == schedule.PskTypeResumption {
+		if psk, ok := g.cachedPsk(ResumptionPskCacheKey(pid.PskGroupID, pid.PskEpoch)); ok {
+			return psk, nil
+		}
+		if g.PSKStore == nil {
+			return nil, fmt.Errorf("missing resumption PSK for group=%x epoch=%d", pid.PskGroupID, pid.PskEpoch)
+		}
+		psk, err := NewPSKResolver(g.PSKStore).ResolvePSK(pid)
+		if err != nil {
+			return nil, fmt.Errorf("resolving resumption PSK: %w", err)
+		}
+		return psk, nil
+	}
+
+	if psk, ok := g.cachedPsk(string(pid.ID)); ok {
+		return psk, nil
+	}
+	if g.PSKStore == nil {
+		return nil, fmt.Errorf("missing PSK for proposal: %x", pid.ID)
+	}
+	psk, err := g.PSKStore.GetPSK(pid.ID)
+	if err != nil {
+		return nil, fmt.Errorf("resolving PSK from store: %w", err)
+	}
+	return psk, nil
 }
 
 // ResumptionPskCacheKey builds a compound cache key for resumption PSKs

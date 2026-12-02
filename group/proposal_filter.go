@@ -353,10 +353,9 @@ func (pf *ProposalFilter) checkDuplicates(proposals []FilteredProposal) error {
 			}
 
 		case ProposalTypePreSharedKey:
-			// RFC §12.2: PSK IDs must not repeat within a commit
+			// RFC 9420 §12.2 compares the full PreSharedKeyID, including usage and nonce.
 			if fp.Proposal.PreSharedKey != nil {
-				pid := fp.Proposal.PreSharedKey.PskID
-				key := string(pid.ID) + fmt.Sprintf(":%d:%x:%d", pid.PskType, pid.PskGroupID, pid.PskEpoch)
+				key := string(ProposalMarshal(fp.Proposal))
 				if pskIDs[key] {
 					return fmt.Errorf("duplicate PSK ID in proposals: %w", ErrInvalidProposal)
 				}
@@ -618,34 +617,46 @@ func hashKeyPackage(kp *keypackages.KeyPackage) string {
 func (g *Group) FilterProposalsForCommit(
 	capabilities *keypackages.Capabilities,
 ) ([]FilteredProposal, error) {
-	// RFC 9420 §12.2: prefer other proposals, so a ReInit can be resent in a
-	// later epoch. If only ReInit proposals are eligible, commit the first one.
-	hasNonReInit := false
-	for _, sp := range g.proposals.Proposals {
-		if sp.Proposal != nil && sp.Proposal.Type != ProposalTypeReInit && !isRemoveOfCommitterByOther(sp, g.ownLeafIndex) {
-			hasNonReInit = true
-			break
-		}
-	}
-
-	reInitKept := false
+	var firstReInit FilteredProposal
+	seenPSKs := make(map[string]bool)
 	filtered := make([]FilteredProposal, 0, len(g.proposals.Proposals))
 	for _, sp := range g.proposals.Proposals {
 		if isRemoveOfCommitterByOther(sp, g.ownLeafIndex) {
 			continue
 		}
-		if sp.Proposal != nil && sp.Proposal.Type == ProposalTypeReInit {
-			if hasNonReInit || reInitKept {
-				continue
-			}
-			reInitKept = true
-		}
-		filtered = append(filtered, FilteredProposal{
+		fp := FilteredProposal{
 			Proposal:   sp.Proposal,
 			Sender:     sp.Sender,
 			IsExternal: isExternalSenderIndex(sp.Sender, g.ratchetTree.NumLeaves),
 			Ref:        sp.Ref,
-		})
+		}
+		if sp.Proposal != nil {
+			switch sp.Proposal.Type {
+			case ProposalTypeReInit:
+				if firstReInit.Proposal == nil {
+					firstReInit = fp
+				}
+				continue
+			case ProposalTypePreSharedKey:
+				if sp.Proposal.PreSharedKey != nil {
+					// Skip duplicate PSK proposals and PSKs unavailable to the committer.
+					key := string(ProposalMarshal(sp.Proposal))
+					if seenPSKs[key] {
+						continue
+					}
+					if _, err := g.resolveProposalPSK(&sp.Proposal.PreSharedKey.PskID); err != nil {
+						continue
+					}
+					seenPSKs[key] = true
+				}
+			}
+		}
+		filtered = append(filtered, fp)
+	}
+
+	// RFC 9420 §12.2 prefers the other eligible proposals over a ReInit.
+	if len(filtered) == 0 && firstReInit.Proposal != nil {
+		filtered = append(filtered, firstReInit)
 	}
 
 	pf := NewProposalFilter(
