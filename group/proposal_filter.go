@@ -62,7 +62,7 @@ type FilteredProposal struct {
 //   - No Update of the committer itself
 //   - No Remove of the committer
 //   - ExternalInit only from external senders
-//   - ReInit incompatible with other proposals (except PreSharedKey)
+//   - ReInit must be the only proposal in the commit
 //   - Validate KeyPackages in Add proposals
 //   - No duplicate proposals of the same type for the same member
 //
@@ -287,29 +287,17 @@ func (pf *ProposalFilter) validateSingleProposal(
 
 // validateProposalCombinations validates combinations of proposals.
 func (pf *ProposalFilter) validateProposalCombinations(proposals []FilteredProposal) error {
-	hasReInit := false
-	hasOther := false
-
-	for _, fp := range proposals {
-		switch fp.Proposal.Type {
-		case ProposalTypeReInit:
-			hasReInit = true
-		case ProposalTypePreSharedKey:
-			// PreSharedKey is compatible with ReInit
-		default:
-			hasOther = true
+	// RFC 9420 §12.2: a ReInit cannot share a commit with any other proposal.
+	if len(proposals) > 1 {
+		for _, fp := range proposals {
+			if fp.Proposal.Type == ProposalTypeReInit {
+				return fmt.Errorf("reinit incompatible with other proposals: %w", ErrInvalidProposal)
+			}
 		}
 	}
 
-	// RFC §12.2: ReInit is incompatible with other types (except PreSharedKey)
-	if hasReInit && hasOther {
-		return fmt.Errorf("reinit incompatible with other proposal types: %w", ErrInvalidProposal)
-	}
-
-	// RFC §11.2 / §11.3: validate Resumption PSK usage context.
-	//   - usage == reinit: MUST only appear when there is exactly one ReInit proposal.
-	//   - usage == branch: MUST NOT appear in a normal commit (only valid in the
-	//     first commit of a branched group, which is handled at the Branch call site).
+	// RFC 9420 §11.2: a reinit resumption PSK belongs to the initial commit
+	// of the successor group. Reject it in the regular proposal list.
 	for _, fp := range proposals {
 		if fp.Proposal.Type != ProposalTypePreSharedKey || fp.Proposal.PreSharedKey == nil {
 			continue
@@ -319,12 +307,7 @@ func (pf *ProposalFilter) validateProposalCombinations(proposals []FilteredPropo
 			continue
 		}
 		if schedule.ResumptionPSKUsage(pid.Usage) == schedule.ResumptionUsageReinit {
-			// RFC §11.3: usage=reinit MUST only appear with a ReInit proposal in the same commit.
-			if !hasReInit {
-				return fmt.Errorf("resumption PSK with usage=reinit requires a ReInit proposal in the same commit: %w", ErrInvalidProposal)
-			}
-			// usage=branch: valid only in a Branch commit, but ProposalFilter lacks the context
-			// to distinguish branch commits from regular ones — left to the call site.
+			return fmt.Errorf("resumption PSK with usage=reinit outside reinitialization: %w", ErrInvalidProposal)
 		}
 	}
 
@@ -635,10 +618,27 @@ func hashKeyPackage(kp *keypackages.KeyPackage) string {
 func (g *Group) FilterProposalsForCommit(
 	capabilities *keypackages.Capabilities,
 ) ([]FilteredProposal, error) {
+	// RFC 9420 §12.2: prefer other proposals, so a ReInit can be resent in a
+	// later epoch. If only ReInit proposals are eligible, commit the first one.
+	hasNonReInit := false
+	for _, sp := range g.proposals.Proposals {
+		if sp.Proposal != nil && sp.Proposal.Type != ProposalTypeReInit && !isRemoveOfCommitterByOther(sp, g.ownLeafIndex) {
+			hasNonReInit = true
+			break
+		}
+	}
+
+	reInitKept := false
 	filtered := make([]FilteredProposal, 0, len(g.proposals.Proposals))
 	for _, sp := range g.proposals.Proposals {
 		if isRemoveOfCommitterByOther(sp, g.ownLeafIndex) {
 			continue
+		}
+		if sp.Proposal != nil && sp.Proposal.Type == ProposalTypeReInit {
+			if hasNonReInit || reInitKept {
+				continue
+			}
+			reInitKept = true
 		}
 		filtered = append(filtered, FilteredProposal{
 			Proposal:   sp.Proposal,

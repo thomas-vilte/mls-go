@@ -1,6 +1,7 @@
 package group
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -242,12 +243,20 @@ func TestProposalFilter_ValidateCombinations(t *testing.T) {
 			wantError: true,
 		},
 		{
-			name: "reinit compatible with psk",
+			name: "reinit incompatible with psk",
 			proposals: []FilteredProposal{
 				{Proposal: NewReInitProposal([]byte("new"), 1, keypackages.MLS128DHKEMP256, nil), Sender: 0},
 				{Proposal: NewPreSharedKeyProposal(1, []byte("psk")), Sender: 0},
 			},
-			wantError: false,
+			wantError: true,
+		},
+		{
+			name: "reinit incompatible with another reinit",
+			proposals: []FilteredProposal{
+				{Proposal: NewReInitProposal([]byte("first"), 1, keypackages.MLS128DHKEMP256, nil), Sender: 0},
+				{Proposal: NewReInitProposal([]byte("second"), 1, keypackages.MLS128DHKEMP256, nil), Sender: 0},
+			},
+			wantError: true,
 		},
 		{
 			name: "reinit alone is valid",
@@ -261,11 +270,46 @@ func TestProposalFilter_ValidateCombinations(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := pf.validateProposalCombinations(tt.proposals)
-			if tt.wantError && err == nil {
-				t.Errorf("expected error but got nil")
+			if tt.wantError && !errors.Is(err, ErrInvalidProposal) {
+				t.Errorf("got %v, want ErrInvalidProposal", err)
 			}
 			if !tt.wantError && err != nil {
 				t.Errorf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// TestFilterProposalsForCommitSelectsReInit checks that the local committer prefers
+// other proposals over a ReInit and keeps only the first of several ReInit proposals.
+func TestFilterProposalsForCommitSelectsReInit(t *testing.T) {
+	first := NewReInitProposal([]byte("first"), 1, keypackages.MLS128DHKEMP256, nil)
+	second := NewReInitProposal([]byte("second"), 1, keypackages.MLS128DHKEMP256, nil)
+	extensions := NewGroupContextExtensionsProposal(nil)
+	tests := []struct {
+		name    string
+		pending []*Proposal
+		want    *Proposal
+	}{
+		{name: "other proposal takes priority", pending: []*Proposal{first, extensions}, want: extensions},
+		{name: "only the first reinit is selected", pending: []*Proposal{first, second}, want: first},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g, _ := createTestGroup(t)
+			for _, p := range tt.pending {
+				g.proposals.AddProposal(p, g.ownLeafIndex)
+			}
+
+			got, err := g.FilterProposalsForCommit(nil)
+			if err != nil {
+				t.Fatalf("FilterProposalsForCommit: %v", err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("got %d proposals, want 1", len(got))
+			}
+			if got[0].Proposal != tt.want {
+				t.Errorf("got proposal %v, want %v", got[0].Proposal, tt.want)
 			}
 		})
 	}
