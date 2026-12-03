@@ -687,12 +687,44 @@ func JoinFromWelcome(
 }
 
 // JoinFromWelcomeWithContext allows a new member to join using a Welcome, supporting context cancellation.
+// A Welcome with a reinit or branch PSK is refused; use JoinFromWelcomeWithOptions with WithResumptionContext.
 func JoinFromWelcomeWithContext(
 	ctx context.Context,
 	welcome *Welcome,
 	myKeyPackage *keypackages.KeyPackage,
 	myPrivateKeys *keypackages.KeyPackagePrivateKeys,
 	externalPsks map[string][]byte,
+) (*Group, error) {
+	return joinFromWelcome(ctx, welcome, myKeyPackage, myPrivateKeys, externalPsks, &joinConfig{})
+}
+
+// JoinFromWelcomeWithOptions is JoinFromWelcomeWithContext with join options. WithResumptionContext lets the
+// joiner accept a Welcome of a reinitialized group or a branched subgroup after checking it against the old
+// group (RFC 9420 §11.2, §11.3, §12.4.3.1).
+func JoinFromWelcomeWithOptions(
+	ctx context.Context,
+	welcome *Welcome,
+	myKeyPackage *keypackages.KeyPackage,
+	myPrivateKeys *keypackages.KeyPackagePrivateKeys,
+	externalPsks map[string][]byte,
+	opts ...JoinOption,
+) (*Group, error) {
+	cfg := &joinConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(cfg)
+		}
+	}
+	return joinFromWelcome(ctx, welcome, myKeyPackage, myPrivateKeys, externalPsks, cfg)
+}
+
+func joinFromWelcome(
+	ctx context.Context,
+	welcome *Welcome,
+	myKeyPackage *keypackages.KeyPackage,
+	myPrivateKeys *keypackages.KeyPackagePrivateKeys,
+	externalPsks map[string][]byte,
+	cfg *joinConfig,
 ) (*Group, error) {
 	select {
 	case <-ctx.Done():
@@ -757,12 +789,28 @@ func JoinFromWelcomeWithContext(
 		return nil, fmt.Errorf("welcome requires %d PSK(s) but no PSK store was provided: %w", len(groupSecrets.Psks), ErrWelcomeMissingPSK)
 	}
 	var psks []schedule.Psk
+	// operationPSKs counts resumption PSKs with usage reinit or branch (RFC 9420 §11.2, §11.3), and
+	// operationPSK is the one the Welcome carries.
+	operationPSKs := 0
+	var operationPSK *PskID
 	for _, pskRef := range groupSecrets.Psks {
 		var pskBytes []byte
 		var ok bool
 
 		switch pskRef.PskType {
 		case 2: // Resumption PSK: lookup by compound key (group_id, epoch)
+			switch schedule.ResumptionPSKUsage(pskRef.Usage) {
+			case schedule.ResumptionUsageApplication:
+			case schedule.ResumptionUsageReinit, schedule.ResumptionUsageBranch:
+				operationPSKs++
+				ref := pskRef
+				operationPSK = &ref
+				if operationPSKs > 1 {
+					return nil, fmt.Errorf("welcome carries more than one reinit or branch resumption PSK: %w", ErrWelcomeInvalidPSK)
+				}
+			default:
+				return nil, fmt.Errorf("welcome resumption PSK with undefined usage %d (RFC 9420 §8.4): %w", pskRef.Usage, ErrWelcomeInvalidPSK)
+			}
 			resumptionKey := ResumptionPskCacheKey(pskRef.PskGroupID, pskRef.PskEpoch)
 			pskBytes, ok = externalPsks[resumptionKey]
 			if !ok {
@@ -876,9 +924,23 @@ func JoinFromWelcomeWithContext(
 			ratchetTreeParseErr = parseErr
 		}
 	}
+	if ratchetTree == nil && ratchetTreeParseErr == nil && cfg != nil && len(cfg.ratchetTree) > 0 {
+		// A tree delivered out of band (WithExternalRatchetTree, RFC 9420 §12.4.3.3) is validated like the extension.
+		parsed, parseErr := treesync.UnmarshalTreeFromExtension(cfg.ratchetTree, groupInfo.GroupContext.CipherSuite)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parsing the ratchet tree given with WithExternalRatchetTree: %w", ErrRatchetTreeUnmarshal)
+		}
+		ratchetTree = parsed.ExpandToPowerOf2()
+		treeFromExtension = true
+	}
 	if ratchetTree == nil {
 		if ratchetTreeParseErr != nil {
 			return nil, fmt.Errorf("parsing ratchet_tree extension: %w", ErrRatchetTreeUnmarshal)
+		}
+		// RFC 9420 §12.4.3.1: a reinit or branch Welcome is checked against the members of the new group, which
+		// needs its tree.
+		if operationPSK != nil {
+			return nil, fmt.Errorf("welcome with a reinit or branch PSK has no ratchet tree to check (use WithExternalRatchetTree): %w", ErrWelcomeInvalidPSK)
 		}
 		ratchetTree = treesync.NewRatchetTree(1, groupInfo.GroupContext.CipherSuite)
 	}
@@ -906,6 +968,10 @@ func JoinFromWelcomeWithContext(
 
 	// Initialize GroupContext from GroupInfo
 	groupContext := groupInfo.GroupContext
+	// RFC 9420 §12.4.3.1: with a resumption PSK of usage reinit or branch, the GroupInfo epoch MUST be 1.
+	if operationPSKs > 0 && groupContext.Epoch.AsUint64() != 1 {
+		return nil, fmt.Errorf("welcome with a reinit or branch PSK is for epoch %d, want 1 (RFC 9420 §12.4.3.1): %w", groupContext.Epoch.AsUint64(), ErrWelcomeInvalidPSK)
+	}
 
 	// RFC §13.4: a joiner MUST verify that it supports every extension in the GroupContext.
 	// We check against the library's implemented extension types (not the leaf node's
@@ -983,6 +1049,12 @@ func JoinFromWelcomeWithContext(
 	// joiner must validate via the external ratchet tree they supply later.
 	if treeFromExtension && !ownLeafFound {
 		return nil, fmt.Errorf("own leaf not found in ratchet tree: %w", ErrJoinerLeafNotFound)
+	}
+	// RFC 9420 §12.4.3.1: a reinit or branch Welcome is checked against the old group it names.
+	if operationPSK != nil {
+		if err := checkResumptionWelcome(cfg, operationPSK, groupContext, ratchetTree); err != nil {
+			return nil, err
+		}
 	}
 	// Create Group
 	group := &Group{

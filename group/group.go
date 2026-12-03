@@ -81,17 +81,21 @@ func (e Epoch) AsUint64() uint64 {
 // Group is not safe for concurrent use. Callers that access the same Group from
 // multiple goroutines must provide external synchronization.
 type Group struct {
-	groupID               *ID
-	epoch                 Epoch
-	cipherSuite           ciphersuite.CipherSuite
-	groupContext          *GroupContext
-	ratchetTree           *treesync.RatchetTree
-	ownLeafIndex          LeafNodeIndex
-	epochSecrets          *schedule.EpochSecrets
-	proposals             *ProposalStore
-	proposalByRef         map[string]*Proposal
-	pendingCommit         *StagedCommit
-	confirmationTag       []byte
+	groupID         *ID
+	epoch           Epoch
+	cipherSuite     ciphersuite.CipherSuite
+	groupContext    *GroupContext
+	ratchetTree     *treesync.RatchetTree
+	ownLeafIndex    LeafNodeIndex
+	epochSecrets    *schedule.EpochSecrets
+	proposals       *ProposalStore
+	proposalByRef   map[string]*Proposal
+	pendingCommit   *StagedCommit
+	confirmationTag []byte
+	// initialPSKUsage is the resumption PSK usage that the first Commit of this group may carry: branch for
+	// the subgroup Branch creates, reinit for the group NewGroupFromReInit creates (RFC 9420 §11.2, §11.3,
+	// §12.1.4). It applies only at epoch 0; zero means none.
+	initialPSKUsage       schedule.ResumptionPSKUsage
 	interimTranscriptHash []byte
 	keySchedule           *schedule.KeySchedule
 	members               map[LeafNodeIndex]*Member
@@ -1753,7 +1757,14 @@ func (g *Group) processReceivedCommit(
 	// apply to it. An external commit follows the external Commit rules instead: its joiner is not a tree
 	// member yet, so the list is checked against the joiner's credential from the UpdatePath.
 	pf := NewProposalFilter(g.groupContext, LeafNodeIndex(senderLeafIdx), g.members, g.cipherSuite, g.ratchetTree)
+	if g.epoch.AsUint64() == 0 {
+		pf.initialPSKUsage = g.initialPSKUsage
+	}
 	if isExternalCommit {
+		// RFC 9420 §11.2 and §11.3: the creator sends the first Commit with the operation's PSK.
+		if pf.initialPSKUsage != 0 {
+			return fmt.Errorf("external commit before the initial commit of a reinit or branch group: %w", ErrInvalidProposal)
+		}
 		if err := pf.validateExternalCommitProposals(proposals, commit.Path.LeafNode); err != nil {
 			return fmt.Errorf("external commit contains invalid proposals: %w", err)
 		}
@@ -2829,21 +2840,10 @@ func Branch(
 		return nil, fmt.Errorf("creating branch group: %w", err)
 	}
 
-	// Inject the resumption PSK from the old group into the new group's cache.
-	branchNonce := make([]byte, cs.HashLength())
-	if _, err := rand.Read(branchNonce); err != nil {
-		return nil, fmt.Errorf("generating branch psk nonce: %w", err)
+	// RFC §11.3: the first commit carries a resumption PSK proposal with usage branch.
+	if err := newGroup.BeginBranch(oldGroup); err != nil {
+		return nil, err
 	}
-	oldGroupID := oldGC.GroupID.AsSlice()
-	oldEpoch := oldGC.Epoch.AsUint64()
-	resumptionKey := ResumptionPskCacheKey(oldGroupID, oldEpoch)
-	// LoadPsk keeps the slice it is given. The branch gets its own copy, so it does not share bytes
-	// with the live epoch secrets of oldGroup. The other resumption caches copy as well.
-	newGroup.LoadPsk([]byte(resumptionKey), append([]byte(nil), oldGroup.EpochSecrets().ResumptionSecret.AsSlice()...))
-
-	// RFC §11.3: first commit MUST include a resumption PSK proposal with usage=branch.
-	branchProposal := NewBranchPSKProposal(oldGroupID, oldEpoch, branchNonce)
-	newGroup.Proposals().AddProposal(branchProposal, newGroup.OwnLeafIndex())
 
 	// Add the other members as Add proposals.
 	for _, kp := range otherMembers {
@@ -3105,6 +3105,12 @@ func (g *Group) processProposalContent(ac *framing.AuthenticatedContent, sender 
 				return err
 			}
 		}
+	case ProposalTypePreSharedKey:
+		// A proposal sent on its own is never part of a reinitialization or branching, and an invalid one
+		// kept in the store could prevent this member from committing.
+		if err := validateStandalonePSKProposal(proposal.PreSharedKey, g.cipherSuite); err != nil {
+			return err
+		}
 	case ProposalTypeUpdate:
 		// RFC §12.2: Verify that sender is an active member
 		senderLeaf := g.ratchetTree.GetLeaf(treesync.LeafIndex(sender))
@@ -3363,6 +3369,10 @@ func NewGroupFromReInit(
 	if myKP.LeafNode == nil {
 		return nil, fmt.Errorf("key package leaf node is nil")
 	}
+	// The creator's leaf belongs to the new group, so its key package has to use the ReInit's cipher suite.
+	if myKP.CipherSuite != reInit.CipherSuite {
+		return nil, fmt.Errorf("key package cipher suite %d differs from the ReInit cipher suite %d", myKP.CipherSuite, reInit.CipherSuite)
+	}
 
 	cs := reInit.CipherSuite
 	ratchetTree := treesync.NewRatchetTree(1, cs)
@@ -3386,10 +3396,11 @@ func NewGroupFromReInit(
 	}
 	_, _ = ratchetTree.AddLeaf(leafData)
 
-	groupExtensions := cloneExtensions(reInit.Extensions)
-	if cfg.extensions != nil {
-		groupExtensions = cloneExtensions(cfg.extensions)
+	// RFC 9420 §11.2: the new group's extensions MUST be those of the ReInit proposal.
+	if cfg.extensions != nil && !sameExtensions(cfg.extensions, reInit.Extensions) {
+		return nil, fmt.Errorf("WithExtensions differs from the extensions of the ReInit proposal (RFC 9420 §11.2)")
 	}
+	groupExtensions := cloneExtensions(reInit.Extensions)
 	if groupExtensions == nil {
 		groupExtensions = []Extension{}
 	}
@@ -3404,49 +3415,21 @@ func NewGroupFromReInit(
 		Extensions:              groupExtensions,
 	}
 
-	// RFC 9420 §11: the creator's epoch_secret is "a fresh random value of size
-	// KDF.Nh". A zero init_secret would make epoch 0 a function of the reinit PSK
-	// and public values only, which NewGroup avoids. Seed the key schedule with
-	// the init_secret of a fresh epoch_secret; the reinit PSK is still mixed in below.
+	// RFC 9420 §11: epoch 0 is set up as for any new group, from a fresh random epoch_secret. The link to
+	// the old group is the reinit PSK: the first Commit injects it, so the Welcome carries its PreSharedKeyID
+	// and a joiner needs the old group's resumption secret (§11.2).
 	epochSecret, err := ciphersuite.NewSecretRandomCS(cs)
 	if err != nil {
 		return nil, fmt.Errorf("generating reinit epoch_secret: %w", err)
 	}
-	seedSecrets, err := schedule.NewKeyScheduleFromEpochSecret(cs, epochSecret).DeriveEpochSecrets()
+	epochSecrets, err := schedule.NewKeyScheduleFromEpochSecret(cs, epochSecret).DeriveEpochSecrets()
 	if err != nil {
-		return nil, fmt.Errorf("deriving reinit init_secret: %w", err)
+		return nil, fmt.Errorf("deriving reinit epoch secrets: %w", err)
 	}
-	keySchedule := schedule.NewKeySchedule(cs, seedSecrets.InitSecret)
-	// RFC 9420 §12.4.2: commit_secret is the all-zero vector when the Commit has no path.
-	commitSecret := ciphersuite.ZeroSecretCS(cs)
-	keySchedule.SetCommitSecret(commitSecret)
-
-	groupContextBytes := groupContext.Marshal()
-	if _, err := keySchedule.ComputeJoinerSecret(groupContextBytes); err != nil {
-		return nil, fmt.Errorf("computing joiner secret: %w", err)
-	}
-
+	keySchedule := schedule.NewKeySchedule(cs, epochSecrets.InitSecret)
 	pskNonce := make([]byte, cs.HashLength()) // RFC §8.4: fresh random nonce of length KDF.Nh
 	if _, err := rand.Read(pskNonce); err != nil {
 		return nil, fmt.Errorf("generating reinit psk_nonce: %w", err)
-	}
-	resumptionPsk := schedule.Psk{
-		PskType:    schedule.PskTypeResumption,
-		PskNonce:   pskNonce,
-		Psk:        resumptionSecret.AsSlice(),
-		Usage:      uint8(schedule.ResumptionUsageReinit),
-		PskGroupID: oldGroupID,
-		PskEpoch:   oldEpoch,
-	}
-	if _, err := keySchedule.ComputePskSecret([]schedule.Psk{resumptionPsk}); err != nil {
-		return nil, fmt.Errorf("computing reinit psk secret: %w", err)
-	}
-	if _, err := keySchedule.ComputeEpochSecret(groupContextBytes); err != nil {
-		return nil, fmt.Errorf("computing reinit epoch secret: %w", err)
-	}
-	epochSecrets, err := keySchedule.DeriveEpochSecrets()
-	if err != nil {
-		return nil, fmt.Errorf("deriving reinit epoch secrets: %w", err)
 	}
 	initialTag, initialInterim := initialEpochTranscript(cs, epochSecrets, groupContext.ConfirmedTranscriptHash)
 	group := &Group{
@@ -3470,7 +3453,6 @@ func NewGroupFromReInit(
 		extensionHandlers:     cfg.extensionHandlers,
 		credentialValidator:   cfg.credentialValidator,
 	}
-	group.cachedPsks[string(reInit.GroupID)] = resumptionSecret.AsSlice()
 	group.secretTree, err = secrettree.NewTree(epochSecrets.EncryptionSecret, ratchetTree.NumLeaves, cs)
 	if err != nil {
 		return nil, fmt.Errorf("initializing secret tree: %w", err)
@@ -3481,7 +3463,69 @@ func NewGroupFromReInit(
 		Credential: myKP.LeafNode.Credential,
 		Active:     true,
 	}
+	// The first Commit carries the reinit PSK as a PreSharedKey proposal, which RFC 9420 §12.1.4 accepts
+	// only while the reinitialization is processed (initialPSKUsage). The PSK value is the old group's
+	// resumption secret of the epoch after the Commit that covered the ReInit.
+	group.LoadPsk([]byte(ResumptionPskCacheKey(oldGroupID, oldEpoch)), append([]byte(nil), resumptionSecret.AsSlice()...))
+	group.proposals.AddProposal(newReInitPSKProposal(oldGroupID, oldEpoch, pskNonce), group.ownLeafIndex)
+	group.initialPSKUsage = schedule.ResumptionUsageReinit
 	return group, nil
+}
+
+// BeginBranch makes g, a group just created at epoch 0, the subgroup of a branch from oldGroup (RFC 9420
+// §11.3). It loads oldGroup's current resumption secret and queues the PreSharedKey proposal with usage branch
+// that g's first Commit carries; that proposal is valid only there (§12.1.4). Branch calls it. Call it directly
+// to branch into a group created with NewGroup, for example with a chosen group ID or extensions. The
+// version and cipher suite of g must be those of oldGroup. Its group ID must differ.
+func (g *Group) BeginBranch(oldGroup *Group) error {
+	if g == nil || oldGroup == nil {
+		return fmt.Errorf("begin branch: group is nil")
+	}
+	if g.groupContext == nil || g.groupContext.GroupID == nil || g.proposals == nil {
+		return fmt.Errorf("begin branch: new group is not initialized")
+	}
+	if g.state != StateOperational {
+		return fmt.Errorf("begin branch: %w", ErrGroupNotOperational)
+	}
+	if g.epoch.AsUint64() != 0 || g.initialPSKUsage != 0 {
+		return fmt.Errorf("begin branch: only a new group at epoch 0, not yet marked for a reinit or branch, can start a branch")
+	}
+	oldGC := oldGroup.groupContext
+	secrets := oldGroup.EpochSecrets()
+	if oldGC == nil || oldGC.GroupID == nil || secrets == nil || secrets.ResumptionSecret == nil {
+		return fmt.Errorf("begin branch: old group context or resumption secret not available")
+	}
+	if g.cipherSuite != oldGroup.cipherSuite || g.groupContext.Version != oldGC.Version {
+		return fmt.Errorf("begin branch: version and cipher suite must match the old group (RFC 9420 §11.3)")
+	}
+	if bytes.Equal(g.groupContext.GroupID.AsSlice(), oldGC.GroupID.AsSlice()) {
+		return fmt.Errorf("begin branch: new group must have a different ID from the old group (RFC 9420 §12.4.3)")
+	}
+	nonce := make([]byte, g.cipherSuite.HashLength()) // RFC §8.4: psk_nonce of length KDF.Nh
+	if _, err := rand.Read(nonce); err != nil {
+		return fmt.Errorf("generating branch psk nonce: %w", err)
+	}
+	oldGroupID := oldGC.GroupID.AsSlice()
+	oldEpoch := oldGC.Epoch.AsUint64()
+	// LoadPsk keeps the slice it is given. The branch gets its own copy, so it does not share bytes with the
+	// live epoch secrets of oldGroup.
+	g.LoadPsk([]byte(ResumptionPskCacheKey(oldGroupID, oldEpoch)), append([]byte(nil), secrets.ResumptionSecret.AsSlice()...))
+	g.proposals.AddProposal(NewBranchPSKProposal(append([]byte(nil), oldGroupID...), oldEpoch, nonce), g.ownLeafIndex)
+	g.initialPSKUsage = schedule.ResumptionUsageBranch
+	return nil
+}
+
+// sameExtensions reports whether a and b list the same extensions in the same order.
+func sameExtensions(a, b []Extension) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Type != b[i].Type || !bytes.Equal(a[i].Data, b[i].Data) {
+			return false
+		}
+	}
+	return true
 }
 
 // GetGroupInfo returns a signed Info for the current epoch (RFC 9420 §12.4.3.2).

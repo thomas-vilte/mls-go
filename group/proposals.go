@@ -212,6 +212,25 @@ func NewResumptionPSKProposal(groupID []byte, epoch uint64, nonce []byte) *Propo
 	}
 }
 
+// newReInitPSKProposal creates the PreSharedKey proposal that the first Commit of a reinitialized group
+// carries (RFC 9420 §11.2): a resumption PSK with usage reinit for the old group and the epoch after the
+// Commit that covered the ReInit.
+func newReInitPSKProposal(oldGroupID []byte, epoch uint64, nonce []byte) *Proposal {
+	return &Proposal{
+		Type: ProposalTypePreSharedKey,
+		PreSharedKey: &PreSharedKeyProposal{
+			PskType: 2, // resumption
+			PskID: PskID{
+				PskType:    2,
+				Usage:      uint8(schedule.ResumptionUsageReinit),
+				PskGroupID: append([]byte(nil), oldGroupID...),
+				PskEpoch:   epoch,
+				Nonce:      nonce,
+			},
+		},
+	}
+}
+
 // NewBranchPSKProposal creates a PreSharedKey proposal for subgroup branching
 // (RFC 9420 §11.3). This proposal MUST appear in the first commit of a
 // branched group and MUST NOT appear in regular commits.
@@ -330,7 +349,12 @@ func validatePreSharedKeyProposal(psk *PreSharedKeyProposal) error {
 	if psk == nil {
 		return ErrNilPreSharedKeyProposal
 	}
-	// Additional PSK validation could be added here
+	// The wire carries the outer psktype, while validation and key resolution read the PreSharedKeyID's; both
+	// must agree.
+	if psk.PskType != psk.PskID.PskType {
+		return fmt.Errorf("pre-shared key proposal psktype %d differs from its PreSharedKeyID psktype %d: %w",
+			psk.PskType, psk.PskID.PskType, ErrInvalidProposal)
+	}
 	return nil
 }
 
