@@ -233,6 +233,30 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 	// SHA-256, so a restored group would derive different exporter, sender data and ratchet values.
 	var epochSecrets *schedule.EpochSecrets
 	if state.EpochSecrets != nil {
+		nh := cs.HashLength()
+		zero := make([]byte, nh)
+		for _, secret := range [...]struct {
+			name  string
+			value []byte
+		}{
+			{"sender_data_secret", state.EpochSecrets.SenderDataSecret},
+			{"encryption_secret", state.EpochSecrets.EncryptionSecret},
+			{"exporter_secret", state.EpochSecrets.ExporterSecret},
+			{"authentication_secret", state.EpochSecrets.AuthenticationSecret},
+			{"confirmation_key", state.EpochSecrets.ConfirmationKey},
+			{"membership_key", state.EpochSecrets.MembershipKey},
+			{"external_secret", state.EpochSecrets.ExternalSecret},
+			{"resumption_secret", state.EpochSecrets.ResumptionSecret},
+			{"init_secret", state.EpochSecrets.InitSecret},
+		} {
+			if len(secret.value) != nh {
+				return nil, fmt.Errorf("epoch secret %s is %d bytes, want %d: %w", secret.name, len(secret.value), nh, ErrInvalidGroupState)
+			}
+			if bytes.Equal(secret.value, zero) {
+				return nil, fmt.Errorf("epoch secret %s is all zeros: %w", secret.name, ErrInvalidGroupState)
+			}
+		}
+
 		epochSecrets = &schedule.EpochSecrets{
 			SenderDataSecret:     ciphersuite.NewSecretForCS(cs, state.EpochSecrets.SenderDataSecret),
 			EncryptionSecret:     ciphersuite.NewSecretForCS(cs, state.EpochSecrets.EncryptionSecret),
