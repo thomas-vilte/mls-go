@@ -110,7 +110,7 @@ func TestOwnProposalEchoIsRecognizedAfterRestore(t *testing.T) {
 
 // TestUnmarshalGroupStateCollapsesLegacyOwnEcho checks that a state saved without LocalRef (by an earlier
 // version) holds the own proposal and, next to it, its echo as a copy with a ProposalRef. Restoring it
-// leaves one entry, and the own proposal takes the ProposalRef.
+// leaves one entry and makes the proposal available in the by-reference index.
 func TestUnmarshalGroupStateCollapsesLegacyOwnEcho(t *testing.T) {
 	aliceGroup, _, _, _ := setupTwoMemberGroup(t)
 	proposal, err := aliceGroup.RemoveMember(1)
@@ -131,7 +131,11 @@ func TestUnmarshalGroupStateCollapsesLegacyOwnEcho(t *testing.T) {
 	if got := len(restored.proposals.Proposals); got != 1 {
 		t.Fatalf("restored proposals = %d, want 1: a legacy echo must not be restored as a copy", got)
 	}
-	if !bytes.Equal(restored.proposals.Proposals[0].LocalRef, echoRef) {
+	stored := restored.proposals.Proposals[0]
+	if !bytes.Equal(stored.LocalRef, echoRef) {
 		t.Fatal("the own proposal did not take the ProposalRef of its legacy echo")
+	}
+	if restored.proposalByRef[string(echoRef)] != stored.Proposal {
+		t.Fatal("the by-reference index does not resolve the legacy echo to the own proposal")
 	}
 }
