@@ -114,10 +114,11 @@ func (ct CredentialType) String() string {
 
 // isGREASE returns true if this is a GREASE type.
 // GREASE values are: 0x0A0A, 0x1A1A, 0x2A2A, ..., 0xEAEA.
-// The pattern ensures high and low bytes have the same form: 0xA0, 0xA.
+// The two bytes are equal, and each is 0xNA with N from 0x0 to 0xE (RFC 9420 §13.5). A mask on the low nibbles
+// alone also matched 0x0A1A, 0x1A0A and 222 more values that the RFC does not reserve.
 func (ct CredentialType) isGREASE() bool {
-	// GREASE values: 0x0A0A, 0x1A1A, 0x2A2A, ..., 0xEAEA
-	return ct >= 0x0A0A && ct <= 0xEAEA && (uint16(ct)&0x0F0F) == 0x0A0A
+	v := uint16(ct)
+	return v>>8 == v&0xFF && v&0x0F == 0x0A && v>>12 <= 0xE
 }
 
 // Credential represents an MLS credential per RFC 9420 §5.3.
@@ -154,6 +155,10 @@ type Credential struct {
 	CredentialType CredentialType
 	Identity       []byte   // For BasicCredential: opaque identity
 	Certificates   [][]byte // For X509Credential: DER-encoded certificates
+	// OpaqueData is the body of a credential of a type this library does not interpret (GREASE or unknown). It
+	// is kept as received and written back by Marshal, so that a leaf node that carries such a credential
+	// keeps the bytes its signature and the tree hash cover (RFC 9420 §5.3, §7.8).
+	OpaqueData []byte
 }
 
 // NewBasicCredential creates a new BasicCredential.
@@ -271,8 +276,8 @@ func (c *Credential) Marshal() []byte {
 		}
 		buf.WriteVLBytes(certData)
 	default:
-		// GREASE or unknown: write empty data
-		buf.WriteVLBytes(nil)
+		// GREASE or unknown: write the body as it was received.
+		buf.WriteVLBytes(c.OpaqueData)
 	}
 
 	return buf.Bytes()
@@ -350,13 +355,14 @@ func unmarshalCredentialFromBuffer(buf *tls.Reader) (*Credential, error) {
 		return nil, errors.New("reserved credential_type 0x0000")
 
 	default:
-		// GREASE or unknown: skip data
-		_, err := buf.ReadVLBytes()
+		// GREASE or unknown: keep the body, which cannot be interpreted but has to be written back as received.
+		body, err := buf.ReadVLBytes()
 		if err != nil {
 			return nil, fmt.Errorf("reading unknown credential data: %w", err)
 		}
 		return &Credential{
 			CredentialType: ct,
+			OpaqueData:     body,
 		}, nil
 	}
 }
@@ -408,11 +414,11 @@ func UnmarshalCredentialFromReader(r *tls.Reader) (*Credential, error) {
 		}, nil
 
 	default:
-		_, err := r.ReadVLBytes()
+		body, err := r.ReadVLBytes()
 		if err != nil {
 			return nil, fmt.Errorf("reading unknown credential data: %w", err)
 		}
-		return &Credential{CredentialType: ct}, nil
+		return &Credential{CredentialType: ct, OpaqueData: body}, nil
 	}
 }
 
