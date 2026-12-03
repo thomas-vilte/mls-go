@@ -338,6 +338,7 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 		if len(ref) > 0 && LeafNodeIndex(pData.Sender) == g.ownLeafIndex {
 			if local := g.proposals.localWithoutRef(g.ownLeafIndex, pData.Proposal); local != nil {
 				local.LocalRef = ref
+				g.proposalByRef[string(ref)] = local.Proposal
 				continue
 			}
 		}
@@ -347,10 +348,12 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 			Ref:      ref,
 			LocalRef: append([]byte(nil), pData.LocalRef...),
 		})
-		// Rebuild the by-ref index so that commits referencing proposals by hash
-		// can resolve them after a state restore (UnmarshalGroupState).
+		// Rebuild the index for commits that reference received or locally signed proposals.
 		if len(ref) > 0 {
 			g.proposalByRef[string(ref)] = proposal
+		}
+		if len(pData.LocalRef) > 0 {
+			g.proposalByRef[string(pData.LocalRef)] = proposal
 		}
 	}
 
