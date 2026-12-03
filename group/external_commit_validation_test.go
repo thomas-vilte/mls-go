@@ -78,6 +78,43 @@ func newExternalCommitTestCommit(t *testing.T, aliceGroup *Group, alice, joiner 
 	return staged
 }
 
+func TestExternalCommitAtEpochZero(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		branch bool
+	}{
+		{name: "new group"},
+		{name: "branch before initial commit", branch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, alice, _ := newEpochZeroGroup(t, "alice")
+			if tc.branch {
+				old, _, _ := newEpochZeroGroup(t, "old")
+				if err := g.BeginBranch(old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := captureExternalCommitTestState(g)
+			joiner := newTestUser(t, "joiner")
+			commit := newExternalCommitTestCommit(t, g, alice, joiner, nil)
+			err := g.ProcessReceivedCommit(commit.authenticatedContent, 0, g.myLeafEncryptionKey)
+			if tc.branch {
+				if !errors.Is(err, ErrInvalidProposal) {
+					t.Fatalf("external commit before the initial branch commit: got %v, want %v", err, ErrInvalidProposal)
+				}
+				assertExternalCommitStateUnchanged(t, g, before)
+				return
+			}
+			if err != nil {
+				t.Fatalf("processing external commit: %v", err)
+			}
+			if g.Epoch().AsUint64() != 1 || !groupHasBasicIdentity(g, joiner) {
+				t.Fatal("external commit did not advance epoch or admit the joiner")
+			}
+		})
+	}
+}
+
 // externalCommitTestProposals returns the proposal list carried by the commit in ac.
 func externalCommitTestProposals(t *testing.T, ac *framing.AuthenticatedContent) []ProposalOrRef {
 	t.Helper()

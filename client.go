@@ -20,6 +20,7 @@ import (
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/group"
 	"github.com/thomas-vilte/mls-go/keypackages"
+	"github.com/thomas-vilte/mls-go/schedule"
 	memorystore "github.com/thomas-vilte/mls-go/storage/memory"
 	"github.com/thomas-vilte/mls-go/treesync"
 )
@@ -257,6 +258,10 @@ var (
 	// this Client participates in. RFC 9420 §12.4.3 requires a new member to verify that group_id is
 	// unique among the groups it participates in.
 	ErrGroupExists = errors.New("mls: group already exists")
+	// ErrReInitJoinUnsupported is returned when JoinGroupWithPSKs receives the Welcome of a reinitialized group:
+	// the Client does not keep the old group's ReInit, which the joiner has to check (RFC 9420 §12.4.3.1). Use
+	// group.JoinFromWelcomeWithOptions with a ResumptionContext instead.
+	ErrReInitJoinUnsupported = errors.New("mls: joining a reinitialized group is not supported by the Client")
 	// ErrNoPendingKeyPackage is returned when JoinGroup is called before FreshKeyPackageBytes.
 	ErrNoPendingKeyPackage = errors.New("mls: no pending key package available")
 	// ErrUnexpectedMessageType is returned when a parsed MLSMessage does not match the expected wire format.
@@ -792,6 +797,12 @@ func (c *Client) JoinGroup(ctx context.Context, welcomeBytes []byte) ([]byte, er
 // resulting Welcome's PSK requirements are threaded through automatically by
 // [Client.CommitPendingProposals] (via [group.StagedCommit.PskIDs] and
 // [group.StagedCommit.RawPskSecret]) — only the joiner side needs this method.
+//
+// A branch Welcome is checked against the old group held by this Client (RFC 9420 §11.3, §12.4.3.1):
+// the old group has to be at the epoch the branch PSK names, and every member of the subgroup has to be a
+// member of it. A Welcome refused by those checks returns an error that wraps [group.ErrWelcomeInvalidPSK].
+// The Welcome of a reinitialized group returns [ErrReInitJoinUnsupported]; join it with
+// [group.JoinFromWelcomeWithOptions] and a [group.ResumptionContext] that carries the ReInit.
 func (c *Client) JoinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, externalPsks map[string][]byte) ([]byte, error) {
 	return c.joinGroupWithPSKs(ctx, welcomeBytes, externalPsks)
 }
@@ -833,8 +844,13 @@ func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, ext
 	var matchKey string
 	var joinMatchErr error
 	for key, pe := range pendingKPs {
-		g, joinErr := group.JoinFromWelcomeWithContext(ctx, welcome, pe.kp, pe.kpPriv, externalPsks)
+		g, joinErr := group.JoinFromWelcomeWithOptions(ctx, welcome, pe.kp, pe.kpPriv, externalPsks,
+			group.WithResumptionContext(c.resumptionContextResolver(ctx)))
 		if joinErr != nil {
+			// Preserve the error when the Welcome matched a key package but failed the resumption checks.
+			if errors.Is(joinErr, group.ErrWelcomeInvalidPSK) && joinMatchErr == nil {
+				joinMatchErr = joinErr
+			}
 			continue
 		}
 		if err := c.validateGroupMembers(ctx, g); err != nil {
@@ -2080,6 +2096,29 @@ func (c *Client) checkGroupIDFree(ctx context.Context, groupID *group.ID) error 
 	default:
 		// Fail closed: without a clear "not found", the group ID cannot be shown to be free.
 		return fmt.Errorf("%s: %w", errStoreNotFoundContract, err)
+	}
+}
+
+// resumptionContextResolver resolves the old group named by a branch Welcome among the groups this Client
+// participates in (RFC 9420 §12.4.3.1).
+func (c *Client) resumptionContextResolver(ctx context.Context) group.ResumptionContextResolver {
+	return func(groupID []byte, epoch uint64, usage schedule.ResumptionPSKUsage) (*group.ResumptionContext, error) {
+		// The stored group state does not keep the proposals of its last Commit, so the ReInit that a reinit
+		// Welcome is checked against cannot be read back: joining a reinitialized group through the Client is
+		// not supported.
+		if usage == schedule.ResumptionUsageReinit {
+			return nil, ErrReInitJoinUnsupported
+		}
+		entry, old, err := c.lockGroup(ctx, groupID)
+		if err != nil {
+			return nil, fmt.Errorf("loading the old group %x: %w", groupID, err)
+		}
+		defer entry.mu.Unlock()
+		// Membership is checked at the epoch the PSK names (RFC 9420 §11.3).
+		if old.Epoch().AsUint64() != epoch {
+			return nil, fmt.Errorf("the old group %x is at epoch %d, the PSK names epoch %d", groupID, old.Epoch().AsUint64(), epoch)
+		}
+		return group.NewResumptionContext(old), nil
 	}
 }
 

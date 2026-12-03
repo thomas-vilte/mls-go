@@ -2,6 +2,7 @@ package group
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
@@ -14,8 +15,9 @@ import (
 )
 
 // stateVersion is the StateData format that MarshalState writes. Version 1 guarantees a confirmation tag
-// and an RFC 9420 §8.2 interim transcript hash for every epoch, epoch 0 included.
-const stateVersion = 1
+// and an RFC 9420 §8.2 interim transcript hash for every epoch, epoch 0 included. Version 2
+// stores cached PSKs with hex-encoded keys and records the initial PSK usage of a reinit or branch group.
+const stateVersion = 2
 
 // StateData represents the serialized state of an MLS group.
 //
@@ -37,7 +39,7 @@ const stateVersion = 1
 //   - ConfirmationTag: Tag confirming epoch agreement (RFC 9420 §8.2)
 //   - EpochSecrets: Serialized epoch secrets (sender_data, encryption, exporter, etc.)
 //   - Members: Map of member state data
-//   - CachedPsks: Cached pre-shared keys for future epochs
+//   - CachedPsksHex: Cached pre-shared keys with hex-encoded IDs
 //   - MyLeafEncryptionKey: This member's current leaf encryption key
 //   - PathNodePrivKeys: Private HPKE keys for copath ancestor nodes derived from
 //     past UpdatePaths (RFC 9420 §12.4.2/§12.4.3.1), needed to decrypt path
@@ -51,23 +53,28 @@ const stateVersion = 1
 type StateData struct {
 	// StateVersion is the format version (stateVersion when written by MarshalState). A state without it was
 	// saved by an earlier version, and UnmarshalGroupState migrates it.
-	StateVersion          int                           `json:"state_version,omitempty"`
-	GroupID               []byte                        `json:"group_id"`
-	Epoch                 uint64                        `json:"epoch"`
-	CipherSuite           uint16                        `json:"cipher_suite"`
-	OwnLeafIndex          uint32                        `json:"own_leaf_index"`
-	RatchetTree           []byte                        `json:"ratchet_tree"`
-	GroupContext          []byte                        `json:"group_context"`
-	InterimTranscriptHash []byte                        `json:"interim_transcript_hash"`
-	ConfirmationTag       []byte                        `json:"confirmation_tag"`
-	EpochSecrets          *schedule.EpochSecretsData    `json:"epoch_secrets"`
-	SecretTree            *secrettree.TreeState         `json:"secret_tree,omitempty"`
-	Members               map[uint32]*MemberStateData   `json:"members"`
-	StoredProposals       []*StoredProposalStateData    `json:"stored_proposals,omitempty"`
-	CachedPsks            map[string][]byte             `json:"cached_psks"`
-	MyLeafEncryptionKey   []byte                        `json:"my_leaf_encryption_key"`
-	PathNodePrivKeys      map[treesync.NodeIndex][]byte `json:"path_node_priv_keys,omitempty"`
-	PendingUpdatePrivKey  []byte                        `json:"pending_update_priv_key,omitempty"`
+	StateVersion          int                         `json:"state_version,omitempty"`
+	GroupID               []byte                      `json:"group_id"`
+	Epoch                 uint64                      `json:"epoch"`
+	CipherSuite           uint16                      `json:"cipher_suite"`
+	OwnLeafIndex          uint32                      `json:"own_leaf_index"`
+	RatchetTree           []byte                      `json:"ratchet_tree"`
+	GroupContext          []byte                      `json:"group_context"`
+	InterimTranscriptHash []byte                      `json:"interim_transcript_hash"`
+	ConfirmationTag       []byte                      `json:"confirmation_tag"`
+	EpochSecrets          *schedule.EpochSecretsData  `json:"epoch_secrets"`
+	SecretTree            *secrettree.TreeState       `json:"secret_tree,omitempty"`
+	Members               map[uint32]*MemberStateData `json:"members"`
+	StoredProposals       []*StoredProposalStateData  `json:"stored_proposals,omitempty"`
+	CachedPsks            map[string][]byte           `json:"cached_psks"`
+	// CachedPsksHex holds the cached PSKs with hex-encoded keys. Resumption keys are binary (group_id ||
+	// epoch), and encoding/json replaces invalid UTF-8 in map keys, so binary keys are encoded before writing state.
+	CachedPsksHex map[string][]byte `json:"cached_psks_hex,omitempty"`
+	// InitialPSKUsage is the reinit or branch usage that the first Commit of a group at epoch 0 carries.
+	InitialPSKUsage      uint8                         `json:"initial_psk_usage,omitempty"`
+	MyLeafEncryptionKey  []byte                        `json:"my_leaf_encryption_key"`
+	PathNodePrivKeys     map[treesync.NodeIndex][]byte `json:"path_node_priv_keys,omitempty"`
+	PendingUpdatePrivKey []byte                        `json:"pending_update_priv_key,omitempty"`
 }
 
 // MemberStateData represents a group member in serialized state.
@@ -125,10 +132,14 @@ func (g *Group) MarshalState() ([]byte, error) {
 		EpochSecrets:          g.epochSecrets.MarshalData(),
 		SecretTree:            g.secretTree.MarshalFull(),
 		Members:               make(map[uint32]*MemberStateData),
-		CachedPsks:            g.cachedPsks,
+		CachedPsksHex:         hexKeyedPsks(g.CachedPsks()),
 		MyLeafEncryptionKey:   g.myLeafEncryptionKey,
 		PathNodePrivKeys:      g.pathNodePrivKeys,
 		PendingUpdatePrivKey:  g.pendingUpdatePrivKey,
+	}
+
+	if g.epoch.AsUint64() == 0 {
+		state.InitialPSKUsage = uint8(g.initialPSKUsage)
 	}
 
 	// Serialize tree
@@ -255,6 +266,11 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 		return nil, fmt.Errorf("missing epoch secrets")
 	}
 
+	cachedPsks, err := restoreCachedPsks(&state)
+	if err != nil {
+		return nil, err
+	}
+
 	// Restore Group
 	g := &Group{
 		groupID:               NewGroupID(state.GroupID),
@@ -269,7 +285,7 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 		keySchedule:           schedule.NewKeySchedule(cs, epochSecrets.InitSecret),
 		secretTree:            st,
 		members:               make(map[LeafNodeIndex]*Member),
-		cachedPsks:            state.CachedPsks,
+		cachedPsks:            cachedPsks,
 		myLeafEncryptionKey:   state.MyLeafEncryptionKey,
 		pathNodePrivKeys:      state.PathNodePrivKeys,
 		pendingUpdatePrivKey:  state.PendingUpdatePrivKey,
@@ -338,6 +354,20 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 		}
 	}
 
+	if state.Epoch == 0 {
+		switch state.StateVersion {
+		case 0, 1:
+			if err := g.restoreLegacyBranchPSKUsage(); err != nil {
+				return nil, err
+			}
+		case stateVersion:
+			switch usage := schedule.ResumptionPSKUsage(state.InitialPSKUsage); usage {
+			case schedule.ResumptionUsageReinit, schedule.ResumptionUsageBranch:
+				g.initialPSKUsage = usage
+			}
+		}
+	}
+
 	switch {
 	case state.StateVersion > stateVersion:
 		return nil, fmt.Errorf("unmarshaling group state: unsupported state version %d: %w", state.StateVersion, ErrInvalidGroupState)
@@ -350,6 +380,63 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 	}
 
 	return g, nil
+}
+
+// restoreLegacyBranchPSKUsage recovers the initial branch usage from the by-value
+// proposal that Branch queued before the state format recorded the usage.
+func (g *Group) restoreLegacyBranchPSKUsage() error {
+	for _, stored := range g.proposals.Proposals {
+		if stored.Sender != g.ownLeafIndex || len(stored.Ref) != 0 || stored.Proposal.Type != ProposalTypePreSharedKey {
+			continue
+		}
+		pid := &stored.Proposal.PreSharedKey.PskID
+		if schedule.PskType(pid.PskType) != schedule.PskTypeResumption ||
+			schedule.ResumptionPSKUsage(pid.Usage) != schedule.ResumptionUsageBranch {
+			continue
+		}
+		if g.initialPSKUsage != 0 || len(pid.Nonce) != g.cipherSuite.HashLength() ||
+			len(pid.PskGroupID) == 0 || bytes.Equal(pid.PskGroupID, g.groupID.AsSlice()) {
+			return fmt.Errorf("unmarshaling group state: invalid initial branch PSK proposal: %w", ErrInvalidGroupState)
+		}
+		key := ResumptionPskCacheKey(pid.PskGroupID, pid.PskEpoch)
+		if psk, ok := g.cachedPsk(key); !ok || len(psk) != g.cipherSuite.HashLength() {
+			return fmt.Errorf("unmarshaling group state: legacy branch PSK is missing or invalid: %w", ErrInvalidGroupState)
+		}
+		g.initialPSKUsage = schedule.ResumptionUsageBranch
+	}
+	return nil
+}
+
+// hexKeyedPsks returns psks with hex-encoded keys, so binary keys survive JSON.
+func hexKeyedPsks(psks map[string][]byte) map[string][]byte {
+	if len(psks) == 0 {
+		return nil
+	}
+	out := make(map[string][]byte, len(psks))
+	for k, v := range psks {
+		out[hex.EncodeToString([]byte(k))] = v
+	}
+	return out
+}
+
+// restoreCachedPsks returns the cached PSKs of state: from CachedPsksHex when present, otherwise from the
+// CachedPsks of states saved before stateVersion 2, whose binary keys may have been altered by JSON.
+func restoreCachedPsks(state *StateData) (map[string][]byte, error) {
+	if state.CachedPsksHex == nil {
+		if state.CachedPsks == nil {
+			return make(map[string][]byte), nil
+		}
+		return state.CachedPsks, nil
+	}
+	out := make(map[string][]byte, len(state.CachedPsksHex))
+	for k, v := range state.CachedPsksHex {
+		key, err := hex.DecodeString(k)
+		if err != nil {
+			return nil, fmt.Errorf("unmarshaling group state: cached PSK key %q is not hex: %w", k, ErrInvalidGroupState)
+		}
+		out[string(key)] = v
+	}
+	return out, nil
 }
 
 // migrateLegacyTranscript completes a state saved before stateVersion 1. Such a state can lack the

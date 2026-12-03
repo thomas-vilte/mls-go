@@ -2,19 +2,18 @@ package group
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
+	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
 )
 
-// TestNewGroupFromReInit_Epoch0NotReproducibleFromPSK checks RFC 9420 §11: the
-// creator's epoch_secret is "a fresh random value of size KDF.Nh". The epoch 0
-// of a successor group must not be a pure function of the reinit psk_secret and
-// the GroupContext. Rebuilding epoch 0 with init_secret = 0, commit_secret = 0
-// and the stored psk_secret must not reproduce the group's epoch secrets.
-func TestNewGroupFromReInit_Epoch0NotReproducibleFromPSK(t *testing.T) {
+// TestNewGroupFromReInit_Epoch0UsesFreshEntropy checks that epoch 0 starts with
+// fresh secrets and the resumption PSK is reserved for the first Commit.
+func TestNewGroupFromReInit_Epoch0UsesFreshEntropy(t *testing.T) {
 	reInit := makeReInitProposal([]byte("gid-epoch0-entropy"))
 	kp, priv := makeSingleKP(t)
 	resumption := ciphersuite.NewSecret(bytes.Repeat([]byte{0x5A}, 32))
@@ -24,9 +23,8 @@ func TestNewGroupFromReInit_Epoch0NotReproducibleFromPSK(t *testing.T) {
 		t.Fatalf("NewGroupFromReInit: %v", err)
 	}
 
-	rawPsk := g.keySchedule.GetRawPskSecret()
-	if rawPsk == nil {
-		t.Fatal("reinit psk_secret is not stored in the key schedule")
+	if g.keySchedule.GetRawPskSecret() != nil {
+		t.Fatal("reinit PSK must be carried by the first Commit")
 	}
 
 	cs := reInit.CipherSuite
@@ -36,8 +34,8 @@ func TestNewGroupFromReInit_Epoch0NotReproducibleFromPSK(t *testing.T) {
 	if _, err := zeroSeed.ComputeJoinerSecret(gcBytes); err != nil {
 		t.Fatalf("ComputeJoinerSecret: %v", err)
 	}
-	if err := zeroSeed.SetPskSecretDirect(rawPsk); err != nil {
-		t.Fatalf("SetPskSecretDirect: %v", err)
+	if _, err := zeroSeed.ComputePskSecret(nil); err != nil {
+		t.Fatalf("ComputePskSecret: %v", err)
 	}
 	if _, err := zeroSeed.ComputeEpochSecret(gcBytes); err != nil {
 		t.Fatalf("ComputeEpochSecret: %v", err)
@@ -48,12 +46,12 @@ func TestNewGroupFromReInit_Epoch0NotReproducibleFromPSK(t *testing.T) {
 	}
 
 	if bytes.Equal(rebuilt.EncryptionSecret.AsSlice(), g.epochSecrets.EncryptionSecret.AsSlice()) {
-		t.Fatal("epoch 0 equals the zero-seeded derivation from the reinit PSK alone; RFC 9420 §11 requires a fresh random epoch_secret")
+		t.Fatal("epoch 0 equals the zero-seeded derivation; RFC 9420 §11 requires a fresh random epoch_secret")
 	}
 }
 
 // TestNewGroupFromReInit_SamePSKDistinctEpochSecrets checks that two successor groups created from the same
-// reinit PSK do not share epoch secrets. The psk_nonce is sampled fresh on every call.
+// reinit PSK start with distinct epoch secrets.
 func TestNewGroupFromReInit_SamePSKDistinctEpochSecrets(t *testing.T) {
 	reInit := makeReInitProposal([]byte("gid-same-psk"))
 	psk := ciphersuite.NewSecret(bytes.Repeat([]byte{0x77}, 32))
@@ -115,9 +113,14 @@ func TestNewGroupFromReInit_JoinFromWelcome(t *testing.T) {
 		t.Fatalf("CreateWelcomeWithOpts: %v", err)
 	}
 
-	bob, err := JoinFromWelcome(welcome, bobKP, bobPriv, nil)
+	psks := map[string][]byte{ResumptionPskCacheKey([]byte("old-group-id"), 1): resumption.AsSlice()}
+	rc := &ResumptionContext{Epoch: 1, ReInit: reInit, Members: []*credentials.Credential{aliceKP.LeafNode.Credential}}
+	bob, err := JoinFromWelcomeWithOptions(context.Background(), welcome, bobKP, bobPriv, psks,
+		WithResumptionContext(func(_ []byte, _ uint64, _ schedule.ResumptionPSKUsage) (*ResumptionContext, error) {
+			return rc, nil
+		}))
 	if err != nil {
-		t.Fatalf("JoinFromWelcome: %v", err)
+		t.Fatalf("JoinFromWelcomeWithOptions: %v", err)
 	}
 	if bob.epoch.AsUint64() != 1 {
 		t.Fatalf("joiner epoch = %d, want 1", bob.epoch.AsUint64())

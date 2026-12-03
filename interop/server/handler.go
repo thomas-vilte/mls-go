@@ -21,6 +21,7 @@ import (
 	"github.com/thomas-vilte/mls-go/group"
 	"github.com/thomas-vilte/mls-go/interop/server/proto"
 	"github.com/thomas-vilte/mls-go/keypackages"
+	"github.com/thomas-vilte/mls-go/schedule"
 )
 
 // Server implements the MLSClient gRPC service
@@ -29,6 +30,9 @@ type Server struct {
 
 	// stateID -> *group.Group
 	groups sync.Map
+
+	// stateID -> *branchParent, captured when the group reaches that state.
+	branchParents sync.Map
 
 	// pskCacheMu protects pskCache from concurrent reads and writes.
 	pskCacheMu sync.RWMutex
@@ -69,6 +73,24 @@ type keyPackageTransaction struct {
 	PrivKeys   *keypackages.KeyPackagePrivateKeys
 }
 
+// branchParent is the old group's context and PSK at a published epoch.
+type branchParent struct {
+	groupID []byte
+	context *group.ResumptionContext
+	psk     []byte
+}
+
+func captureBranchParent(g *group.Group) *branchParent {
+	parent := &branchParent{
+		groupID: bytes.Clone(g.ID().AsSlice()),
+		context: group.NewResumptionContext(g),
+	}
+	if secrets := g.EpochSecrets(); secrets != nil && secrets.ResumptionSecret != nil {
+		parent.psk = bytes.Clone(secrets.ResumptionSecret.AsSlice())
+	}
+	return parent
+}
+
 // reInitState stores pending reinit flow data
 type reInitState struct {
 	ReInit           *group.ReInitProposal
@@ -78,6 +100,9 @@ type reInitState struct {
 	KeyPackage       *keypackages.KeyPackage
 	PrivKeys         *keypackages.KeyPackagePrivateKeys
 	SigPrivKey       *ciphersuite.SignaturePrivateKey
+	// OldMembers are the credentials of the old group's members, which the new group keeps (RFC 9420
+	// §12.4.3.1).
+	OldMembers []*credentials.Credential
 }
 
 // NewServer creates a new gRPC server instance
@@ -97,14 +122,16 @@ func (s *Server) updatePskCache(g *group.Group) {
 	maps.Copy(s.pskCache, psks)
 }
 
-// storeGroup stores g under id and updates the server-wide PSK cache.
+// storeGroup stores g under id and updates the associated caches.
 func (s *Server) storeGroup(id uint32, g *group.Group) {
 	s.updatePskCache(g)
+	s.branchParents.Store(id, captureBranchParent(g))
 	s.groups.Store(id, g)
 }
 
 // deleteGroup removes the group with the given id.
 func (s *Server) deleteGroup(id uint32) {
+	s.branchParents.Delete(id)
 	s.groups.Delete(id)
 }
 
@@ -252,7 +279,7 @@ func (s *Server) CreateKeyPackage(_ context.Context, req *proto.CreateKeyPackage
 }
 
 // JoinGroup joins via Welcome
-func (s *Server) JoinGroup(_ context.Context, req *proto.JoinGroupRequest) (*proto.JoinGroupResponse, error) {
+func (s *Server) JoinGroup(ctx context.Context, req *proto.JoinGroupRequest) (*proto.JoinGroupResponse, error) {
 	// Get transaction
 	txVal, ok := s.transactions.Load(req.TransactionId)
 	if !ok {
@@ -287,12 +314,13 @@ func (s *Server) JoinGroup(_ context.Context, req *proto.JoinGroupRequest) (*pro
 		}
 	}
 
-	// Join group
-	g, err := group.JoinFromWelcome(
+	// Join group. A tree sent apart from the Welcome is validated like the ratchet_tree extension.
+	g, err := group.JoinFromWelcomeWithOptions(ctx,
 		welcome,
 		tx.KeyPackage,
 		tx.PrivKeys,
 		externalPsks,
+		group.WithExternalRatchetTree(req.GetRatchetTree()),
 	)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "joining group: %v", err)
@@ -933,6 +961,12 @@ func (s *Server) Commit(_ context.Context, req *proto.CommitRequest) (*proto.Com
 		return nil, status.Errorf(codes.Internal, "merging commit: %v", err)
 	}
 
+	// Commit advances the group before HandlePendingCommit replaces its state ID.
+	// Refresh an existing snapshot without recreating one for a state that was freed.
+	if parent, ok := s.branchParents.Load(req.StateId); ok {
+		s.branchParents.CompareAndSwap(req.StateId, parent, captureBranchParent(g))
+	}
+
 	// Collect key packages of newly added members from the commit's proposals.
 	var newMemberKPs []*keypackages.KeyPackage
 	for _, prop := range staged.Proposals() {
@@ -1173,19 +1207,13 @@ func (s *Server) HandlePendingReInitCommit(_ context.Context, req *proto.HandleP
 	// The old group state is consumed by the reinit commit; free it now.
 	defer s.freeState(req.StateId)
 
-	// Capture proposals before MergeCommit clears them.
-	var proposals []*group.Proposal
-	if g.PendingCommit() != nil {
-		proposals = g.PendingCommit().Proposals()
-		if err := g.MergeCommit(g.PendingCommit()); err != nil {
+	if pending := g.PendingCommit(); pending != nil {
+		if err := g.MergeCommit(pending); err != nil {
 			return nil, status.Errorf(codes.Internal, "merging pending commit: %v", err)
 		}
-	} else {
-		// Commit was already merged by the Commit RPC — use saved proposals.
-		proposals = g.LastCommittedProposals()
 	}
 
-	return s.finalizeReInitCommit(g, proposals)
+	return s.finalizeReInitCommit(g)
 }
 
 // HandleReInitCommit processes a ReInit commit from another member.
@@ -1202,13 +1230,11 @@ func (s *Server) HandleReInitCommit(_ context.Context, req *proto.HandleCommitRe
 	defer s.freeState(req.StateId)
 
 	// Pre-load proposals from the request so they can be resolved by-reference.
-	var proposals []*group.Proposal
 	for _, pBytes := range req.Proposal {
 		_, p, ref, err := extractByReferenceProposal(pBytes, g)
 		if err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "parsing proposal: %v", err)
 		}
-		proposals = append(proposals, p)
 		if len(ref) > 0 {
 			g.StoreProposalWithRef(p, g.OwnLeafIndex(), ref)
 		} else {
@@ -1265,7 +1291,7 @@ func (s *Server) HandleReInitCommit(_ context.Context, req *proto.HandleCommitRe
 		return nil, status.Errorf(codes.Internal, "processing commit: %v", err)
 	}
 
-	return s.finalizeReInitCommit(g, proposals)
+	return s.finalizeReInitCommit(g)
 }
 
 // finalizeReInitCommit is shared logic for both HandlePendingReInitCommit and
@@ -1274,7 +1300,7 @@ func (s *Server) HandleReInitCommit(_ context.Context, req *proto.HandleCommitRe
 //  2. Extracts the resumption_secret from the new epoch's EpochSecrets.
 //  3. Generates a fresh KeyPackage for the new group's cipher suite.
 //  4. Stores the reinit state under a new reinit_id.
-func (s *Server) finalizeReInitCommit(g *group.Group, proposals []*group.Proposal) (*proto.HandleReInitCommitResponse, error) {
+func (s *Server) finalizeReInitCommit(g *group.Group) (*proto.HandleReInitCommitResponse, error) {
 	// The group just advanced its epoch (MergeCommit / ProcessReceivedCommit),
 	// so its cachedPsks now contains the resumption PSK for this epoch.
 	// storeGroup is not called in the reinit path, so we must push the PSK
@@ -1283,7 +1309,7 @@ func (s *Server) finalizeReInitCommit(g *group.Group, proposals []*group.Proposa
 
 	// Find the ReInit proposal in the committed proposals.
 	var reInitProposal *group.ReInitProposal
-	for _, p := range proposals {
+	for _, p := range g.LastCommittedProposals() {
 		if p.Type == group.ProposalTypeReInit && p.ReInit != nil {
 			reInitProposal = p.ReInit
 			break
@@ -1325,6 +1351,7 @@ func (s *Server) finalizeReInitCommit(g *group.Group, proposals []*group.Proposa
 		KeyPackage:       kp,
 		PrivKeys:         privKeys,
 		SigPrivKey:       sigPrivKey,
+		OldMembers:       memberCredentials(g),
 	})
 
 	kpData := wrapKeyPackage(kp.Marshal())
@@ -1420,7 +1447,7 @@ func (s *Server) ReInitWelcome(_ context.Context, req *proto.ReInitWelcomeReques
 }
 
 // HandleReInitWelcome joins the new group via a Welcome after reinitialization.
-func (s *Server) HandleReInitWelcome(_ context.Context, req *proto.HandleReInitWelcomeRequest) (*proto.JoinGroupResponse, error) {
+func (s *Server) HandleReInitWelcome(ctx context.Context, req *proto.HandleReInitWelcomeRequest) (*proto.JoinGroupResponse, error) {
 	ri, ok := s.reinits.Load(req.ReinitId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "reinit not found: %d", req.ReinitId)
@@ -1433,9 +1460,28 @@ func (s *Server) HandleReInitWelcome(_ context.Context, req *proto.HandleReInitW
 		return nil, status.Errorf(codes.InvalidArgument, "parsing welcome: %v", err)
 	}
 
-	newGroup, err := group.JoinFromWelcome(welcome, state.KeyPackage, state.PrivKeys, s.collectResumptionPSKs())
+	// RFC 9420 §12.4.3.1: the reinit Welcome is checked against the ReInit of the old group's last Commit.
+	reinitContext := &group.ResumptionContext{Epoch: state.OldEpoch, ReInit: state.ReInit, Members: state.OldMembers}
+	psks := s.collectResumptionPSKs()
+	psks[group.ResumptionPskCacheKey(state.OldGroupID, state.OldEpoch)] = bytes.Clone(state.ResumptionSecret.AsSlice())
+	var resolvedReInit bool
+	newGroup, err := group.JoinFromWelcomeWithOptions(ctx, welcome, state.KeyPackage, state.PrivKeys,
+		psks, group.WithExternalRatchetTree(req.GetRatchetTree()),
+		group.WithResumptionContext(func(groupID []byte, _ uint64, usage schedule.ResumptionPSKUsage) (*group.ResumptionContext, error) {
+			if usage != schedule.ResumptionUsageReinit {
+				return nil, fmt.Errorf("expected reinit PSK, got resumption usage %d", usage)
+			}
+			if !bytes.Equal(groupID, state.OldGroupID) {
+				return nil, fmt.Errorf("reinit PSK names group %x, want the old group %x", groupID, state.OldGroupID)
+			}
+			resolvedReInit = true
+			return reinitContext, nil
+		}))
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "joining reinit group: %v", err)
+	}
+	if !resolvedReInit {
+		return nil, status.Error(codes.InvalidArgument, "reinit welcome requires a reinit resumption PSK")
 	}
 
 	stateID := s.generateStateID()
@@ -1496,32 +1542,11 @@ func (s *Server) CreateBranch(_ context.Context, req *proto.CreateBranchRequest)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "creating branch group: %v", err)
 	}
-	if oldGroup.EpochSecrets() == nil || oldGroup.EpochSecrets().ResumptionSecret == nil {
-		return nil, status.Errorf(codes.Internal, "resumption secret not available for branch")
+	// RFC 9420 §11.3 and §12.1.4: the branch PSK is valid only in the first Commit of a group marked as a
+	// branch subgroup, which BeginBranch does.
+	if err := newGroup.BeginBranch(oldGroup); err != nil {
+		return nil, status.Errorf(codes.Internal, "starting branch: %v", err)
 	}
-	branchNonce := make([]byte, cs.HashLength())
-	if _, err := rand.Read(branchNonce); err != nil {
-		return nil, status.Errorf(codes.Internal, "generating branch psk nonce: %v", err)
-	}
-	oldGC := oldGroup.GroupContext()
-	if oldGC == nil {
-		return nil, status.Errorf(codes.Internal, "old group context not available for branch")
-	}
-	branchPskKey := group.ResumptionPskCacheKey(oldGC.GroupID.AsSlice(), oldGC.Epoch.AsUint64())
-	newGroup.LoadPsk([]byte(branchPskKey), oldGroup.EpochSecrets().ResumptionSecret.AsSlice())
-	newGroup.Proposals().AddProposal(&group.Proposal{
-		Type: group.ProposalTypePreSharedKey,
-		PreSharedKey: &group.PreSharedKeyProposal{
-			PskType: 2,
-			PskID: group.PskID{
-				PskType:    2,
-				Usage:      3,
-				PskGroupID: oldGC.GroupID.AsSlice(),
-				PskEpoch:   oldGC.Epoch.AsUint64(),
-				Nonce:      branchNonce,
-			},
-		},
-	}, newGroup.OwnLeafIndex())
 
 	// Add each provided KeyPackage as an Add proposal.
 	for _, kpBytes := range req.KeyPackages {
@@ -1587,9 +1612,17 @@ func (s *Server) CreateBranch(_ context.Context, req *proto.CreateBranchRequest)
 
 // HandleBranch joins a branched subgroup via Welcome.
 //
-// Branches use the same JoinFromWelcome path as regular Welcome. The
-// transaction_id refers to a KeyPackage previously created via NewMemberAddProposal.
-func (s *Server) HandleBranch(_ context.Context, req *proto.HandleBranchRequest) (*proto.HandleBranchResponse, error) {
+// The state ID identifies the member's old group and the transaction ID identifies their pending KeyPackage.
+func (s *Server) HandleBranch(ctx context.Context, req *proto.HandleBranchRequest) (*proto.HandleBranchResponse, error) {
+	parentVal, ok := s.branchParents.Load(req.StateId)
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "branch parent state not found: %d", req.StateId)
+	}
+	parent := parentVal.(*branchParent)
+	if len(parent.psk) == 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "branch parent has no resumption PSK: %d", req.StateId)
+	}
+
 	txVal, ok := s.transactions.Load(req.TransactionId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "transaction not found: %d", req.TransactionId)
@@ -1602,9 +1635,27 @@ func (s *Server) HandleBranch(_ context.Context, req *proto.HandleBranchRequest)
 		return nil, status.Errorf(codes.InvalidArgument, "parsing welcome: %v", err)
 	}
 
-	newGroup, err := group.JoinFromWelcome(welcome, tx.KeyPackage, tx.PrivKeys, s.collectResumptionPSKs())
+	// Use the context and PSK of the same old group state to validate the branch Welcome (RFC 9420 §12.4.3.1).
+	psks := s.collectResumptionPSKs()
+	psks[group.ResumptionPskCacheKey(parent.groupID, parent.context.Epoch)] = bytes.Clone(parent.psk)
+	var resolvedBranch bool
+	newGroup, err := group.JoinFromWelcomeWithOptions(ctx, welcome, tx.KeyPackage, tx.PrivKeys,
+		psks, group.WithExternalRatchetTree(req.GetRatchetTree()),
+		group.WithResumptionContext(func(groupID []byte, _ uint64, usage schedule.ResumptionPSKUsage) (*group.ResumptionContext, error) {
+			if usage != schedule.ResumptionUsageBranch {
+				return nil, fmt.Errorf("expected branch PSK, got resumption usage %d", usage)
+			}
+			if !bytes.Equal(groupID, parent.groupID) {
+				return nil, fmt.Errorf("branch PSK names group %x, want the old group %x", groupID, parent.groupID)
+			}
+			resolvedBranch = true
+			return parent.context, nil
+		}))
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "joining branch group: %v", err)
+	}
+	if !resolvedBranch {
+		return nil, status.Error(codes.InvalidArgument, "branch welcome requires a branch resumption PSK")
 	}
 
 	stateID := s.generateStateID()
@@ -1622,7 +1673,7 @@ func (s *Server) HandleBranch(_ context.Context, req *proto.HandleBranchRequest)
 //
 // The proposal bytes and private key material are returned so the caller can
 // (a) forward the proposal to an existing group member who will commit it, and
-// (b) later call HandleBranch with the resulting Welcome.
+// (b) later call JoinGroup with the resulting Welcome.
 func (s *Server) NewMemberAddProposal(_ context.Context, req *proto.NewMemberAddProposalRequest) (*proto.NewMemberAddProposalResponse, error) {
 	groupInfo, err := unmarshalGroupInfoAnyFormat(req.GroupInfo)
 	if err != nil {
@@ -2095,4 +2146,15 @@ func mlsReadVLBytes(data []byte) (inner []byte, consumed int, err error) {
 		return nil, 0, fmt.Errorf("data too short: need %d, have %d", total, len(data))
 	}
 	return data[hdrLen:total], total, nil
+}
+
+// memberCredentials returns the credentials of g's members.
+func memberCredentials(g *group.Group) []*credentials.Credential {
+	var out []*credentials.Credential
+	for _, m := range g.GetMembers() {
+		if m.Credential != nil {
+			out = append(out, m.Credential)
+		}
+	}
+	return out
 }

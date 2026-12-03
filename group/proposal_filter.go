@@ -26,6 +26,9 @@ type ProposalFilter struct {
 	members      map[LeafNodeIndex]*Member
 	cipherSuite  ciphersuite.CipherSuite
 	tree         *treesync.RatchetTree
+	// initialPSKUsage is the resumption PSK usage (reinit or branch) allowed because the list is the first
+	// Commit of a reinitialized group or of a branched subgroup (RFC 9420 §12.1.4). Zero allows neither.
+	initialPSKUsage schedule.ResumptionPSKUsage
 }
 
 // NewProposalFilter creates a new proposal filter.
@@ -296,8 +299,11 @@ func (pf *ProposalFilter) validateProposalCombinations(proposals []FilteredPropo
 		}
 	}
 
-	// RFC 9420 §11.2: a reinit resumption PSK belongs to the initial commit
-	// of the successor group. Reject it in the regular proposal list.
+	// RFC 9420 §12.1.4, §11.2, §11.3: a resumption PSK with usage reinit or branch is valid only while that
+	// reinitialization or branching is processed, which is the first Commit of the group NewGroupFromReInit
+	// or Branch created (pf.initialPSKUsage), and at most once. Any other usage than application, reinit or
+	// branch is not defined (§8.4).
+	operationPSKs := 0
 	for _, fp := range proposals {
 		if fp.Proposal.Type != ProposalTypePreSharedKey || fp.Proposal.PreSharedKey == nil {
 			continue
@@ -306,11 +312,43 @@ func (pf *ProposalFilter) validateProposalCombinations(proposals []FilteredPropo
 		if schedule.PskType(pid.PskType) != schedule.PskTypeResumption {
 			continue
 		}
-		if schedule.ResumptionPSKUsage(pid.Usage) == schedule.ResumptionUsageReinit {
-			return fmt.Errorf("resumption PSK with usage=reinit outside reinitialization: %w", ErrInvalidProposal)
+		switch usage := schedule.ResumptionPSKUsage(pid.Usage); usage {
+		case schedule.ResumptionUsageApplication:
+		case schedule.ResumptionUsageReinit, schedule.ResumptionUsageBranch:
+			if usage != pf.initialPSKUsage {
+				return fmt.Errorf("resumption PSK with usage %d outside its reinitialization or branching: %w", usage, ErrInvalidProposal)
+			}
+			operationPSKs++
+			if operationPSKs > 1 {
+				return fmt.Errorf("more than one reinit or branch resumption PSK: %w", ErrInvalidProposal)
+			}
+		default:
+			return fmt.Errorf("resumption PSK with undefined usage %d: %w", usage, ErrInvalidProposal)
 		}
 	}
 
+	// RFC 9420 §11.2 and §11.3: the first Commit carries the operation's resumption PSK.
+	if pf.initialPSKUsage != 0 && operationPSKs == 0 {
+		return fmt.Errorf("first Commit of a reinit or branch group must carry its resumption PSK (usage %d): %w",
+			pf.initialPSKUsage, ErrInvalidProposal)
+	}
+	return nil
+}
+
+// validateStandalonePSKProposal checks a PreSharedKey proposal received on its own (by reference). It cannot
+// be part of a reinitialization or branching, so a resumption PSK in it must have usage application, and its
+// psk_nonce must have length KDF.Nh (RFC 9420 §12.1.4).
+func validateStandalonePSKProposal(p *PreSharedKeyProposal, cs ciphersuite.CipherSuite) error {
+	if p == nil {
+		return fmt.Errorf("pre-shared key proposal is empty: %w", ErrInvalidProposal)
+	}
+	if nh := cs.HashLength(); len(p.PskID.Nonce) != nh {
+		return fmt.Errorf("PSK nonce length %d, want %d (KDF.Nh): %w", len(p.PskID.Nonce), nh, ErrInvalidProposal)
+	}
+	if schedule.PskType(p.PskID.PskType) == schedule.PskTypeResumption &&
+		schedule.ResumptionPSKUsage(p.PskID.Usage) != schedule.ResumptionUsageApplication {
+		return fmt.Errorf("resumption PSK with usage %d sent as a proposal on its own: %w", p.PskID.Usage, ErrInvalidProposal)
+	}
 	return nil
 }
 
@@ -666,6 +704,10 @@ func (g *Group) FilterProposalsForCommit(
 		g.cipherSuite,
 		g.ratchetTree,
 	)
+
+	if g.epoch.AsUint64() == 0 {
+		pf.initialPSKUsage = g.initialPSKUsage
+	}
 
 	return pf.FilterAndValidateProposals(filtered, capabilities)
 }
