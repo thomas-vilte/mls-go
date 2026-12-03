@@ -86,6 +86,8 @@ func makeTwoMemberGroups(t *testing.T) (aliceGroup, bobGroup *Group, alice, bob 
 		ConfirmationKey:  aliceGroup.epochSecrets.ConfirmationKey.Clone(),
 		MembershipKey:    aliceGroup.epochSecrets.MembershipKey.Clone(),
 		ResumptionSecret: aliceGroup.epochSecrets.ResumptionSecret.Clone(),
+		// State restore checks the complete set of epoch secrets.
+		AuthenticationSecret: aliceGroup.epochSecrets.AuthenticationSecret.Clone(),
 	}
 	bobGroup.keySchedule = schedule.NewKeySchedule(bobGroup.cipherSuite, bobGroup.epochSecrets.InitSecret)
 	bobGroup.secretTree, err = secrettree.NewTree(bobGroup.epochSecrets.EncryptionSecret, bobGroup.ratchetTree.NumLeaves, bobGroup.cipherSuite)
