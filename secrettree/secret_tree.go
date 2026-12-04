@@ -263,7 +263,8 @@ func (t *Tree) LeafForIndex(leafIndex uint32) (*LeafSecret, error) {
 
 	var leafSecret *ciphersuite.Secret
 	if t.leafCount == 1 {
-		leafSecret = t.encryptionSecret
+		// Give the leaf its own secret so deleting it keeps the root available for restore.
+		leafSecret = t.encryptionSecret.Clone()
 	} else {
 		leafSecret = t.deriveLeafSecret(leafIndex)
 	}
@@ -1030,6 +1031,13 @@ func UnmarshalFull(state *TreeState, cs ciphersuite.CipherSuite) (*Tree, error) 
 	if !cs.IsSupported() {
 		return nil, fmt.Errorf("%w: %d", ciphersuite.ErrUnsupportedSuite, cs)
 	}
+	// Validate the saved root before reconstructing the tree.
+	if err := checkRestoredSecret("encryption_secret", state.EncryptionSecret, cs); err != nil {
+		return nil, err
+	}
+	if allZero(state.EncryptionSecret) {
+		return nil, fmt.Errorf("tree state encryption_secret is all zeros")
+	}
 	tree := &Tree{
 		cs:                 cs,
 		encryptionSecret:   ciphersuite.NewSecretForCS(cs, state.EncryptionSecret),
@@ -1042,13 +1050,17 @@ func UnmarshalFull(state *TreeState, cs ciphersuite.CipherSuite) (*Tree, error) 
 		if leafIndex >= state.LeafCount {
 			return nil, fmt.Errorf("leaf state index %d out of range [0, %d)", leafIndex, state.LeafCount)
 		}
+		leafSecret, handshakeSecret, applicationSecret, err := restoreLeafSecrets(leafIndex, leafState, cs)
+		if err != nil {
+			return nil, err
+		}
 		leaf := &LeafSecret{
 			cs:                         cs,
 			leafIndex:                  leafIndex,
 			generation:                 leafState.Generation,
-			leafSecret:                 ciphersuite.NewSecretForCS(cs, leafState.LeafSecret),
-			handshakeRatchetSecret:     ciphersuite.NewSecretForCS(cs, leafState.HandshakeSecret),
-			applicationRatchetSecret:   ciphersuite.NewSecretForCS(cs, leafState.ApplicationSecret),
+			leafSecret:                 leafSecret,
+			handshakeRatchetSecret:     handshakeSecret,
+			applicationRatchetSecret:   applicationSecret,
 			sequenceNumber:             leafState.SequenceNumber,
 			maxForwardDistance:         tree.maxForwardDistance,
 			secretCache:                make(map[uint32]*cachedGenSecret),
@@ -1058,6 +1070,51 @@ func UnmarshalFull(state *TreeState, cs ciphersuite.CipherSuite) (*Tree, error) 
 		tree.leafCache[leafIndex] = leaf
 	}
 	return tree, nil
+}
+
+// restoreLeafSecrets validates the three secrets of a persisted leaf. Three empty fields represent
+// a deleted leaf. An active leaf must have a complete, nonzero set of secrets.
+func restoreLeafSecrets(leafIndex uint32, ls LeafState, cs ciphersuite.CipherSuite) (leaf, handshake, application *ciphersuite.Secret, err error) {
+	if len(ls.LeafSecret) == 0 && len(ls.HandshakeSecret) == 0 && len(ls.ApplicationSecret) == 0 {
+		return nil, nil, nil, nil
+	}
+
+	for _, f := range []struct {
+		name string
+		val  []byte
+	}{
+		{"leaf_secret", ls.LeafSecret},
+		{"handshake_secret", ls.HandshakeSecret},
+		{"application_secret", ls.ApplicationSecret},
+	} {
+		if err := checkRestoredSecret(fmt.Sprintf("leaf %d %s", leafIndex, f.name), f.val, cs); err != nil {
+			return nil, nil, nil, err
+		}
+		if allZero(f.val) {
+			return nil, nil, nil, fmt.Errorf("tree state leaf %d %s is all zeros", leafIndex, f.name)
+		}
+	}
+
+	return ciphersuite.NewSecretForCS(cs, ls.LeafSecret), ciphersuite.NewSecretForCS(cs, ls.HandshakeSecret),
+		ciphersuite.NewSecretForCS(cs, ls.ApplicationSecret), nil
+}
+
+// checkRestoredSecret rejects a persisted secret that is not as long as the suite's hash (Nh), which is the
+// length of every secret of the secret tree.
+func checkRestoredSecret(name string, b []byte, cs ciphersuite.CipherSuite) error {
+	if len(b) != cs.HashLength() {
+		return fmt.Errorf("tree state %s is %d bytes, want %d", name, len(b), cs.HashLength())
+	}
+	return nil
+}
+
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // sortedGenerations returns the generations marked in marks in ascending order, or nil when there are none.
