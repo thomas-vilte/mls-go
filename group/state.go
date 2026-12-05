@@ -320,6 +320,9 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 
 	// Restaurant members
 	for idx, mData := range state.Members {
+		if mData == nil {
+			return nil, fmt.Errorf("member %d is null: %w", idx, ErrInvalidGroupState)
+		}
 		var kp *keypackages.KeyPackage
 		if len(mData.KeyPackage) > 0 {
 			kp, err = keypackages.UnmarshalKeyPackage(mData.KeyPackage)
