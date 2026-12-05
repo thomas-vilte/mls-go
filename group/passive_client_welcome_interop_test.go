@@ -22,6 +22,7 @@ type passiveClientWelcomeVector struct {
 	KeyPackage                string                     `json:"key_package"`
 	InitPriv                  string                     `json:"init_priv"`
 	Welcome                   string                     `json:"welcome"`
+	RatchetTree               string                     `json:"ratchet_tree"`
 	InitialEpochAuthenticator string                     `json:"initial_epoch_authenticator"`
 }
 
@@ -86,7 +87,11 @@ func TestPassiveClientWelcomeVectors(t *testing.T) {
 				externalPsks[string(pskID)] = pskBytes
 			}
 
-			group, err := JoinFromWelcome(welcome, kp, privKeys, externalPsks)
+			var opts []JoinOption
+			if v.RatchetTree != "" {
+				opts = append(opts, WithExternalRatchetTree(mustDecodeHexBytes(t, v.RatchetTree)))
+			}
+			group, err := JoinFromWelcomeWithOptions(t.Context(), welcome, kp, privKeys, externalPsks, opts...)
 			if err != nil {
 				t.Fatalf("JoinFromWelcome: %v", err)
 			}

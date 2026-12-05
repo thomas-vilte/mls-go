@@ -1,112 +1,99 @@
 package group
 
 import (
+	"bytes"
 	"errors"
 	"testing"
-	"time"
 
-	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/keypackages"
 )
 
-// joinWithDeadline runs JoinFromWelcome under a deadline. A panic is recovered inside the goroutine and
-// reported as a test failure, and a join that never returns fails the test instead of hanging the test binary.
-func joinWithDeadline(t *testing.T, welcome *Welcome, kp *keypackages.KeyPackage, priv *keypackages.KeyPackagePrivateKeys) (*Group, error) {
+func welcomeWithSeparateTree(t *testing.T) (*Welcome, *Group, joinTestMember) {
 	t.Helper()
-	type outcome struct {
-		group    *Group
-		err      error
-		panicked any
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		var res outcome
-		defer func() {
-			res.panicked = recover()
-			done <- res
-		}()
-		res.group, res.err = JoinFromWelcome(welcome, kp, priv, nil)
-	}()
-	select {
-	case res := <-done:
-		if res.panicked != nil {
-			t.Fatalf("JoinFromWelcome panicked: %v", res.panicked)
-		}
-		return res.group, res.err
-	case <-time.After(10 * time.Second):
-		t.Fatal("JoinFromWelcome did not return within 10s")
-		return nil, nil
-	}
-}
-
-// welcomeWithoutRatchetTree creates a Welcome for bob whose GroupInfo carries no ratchet_tree extension.
-// The joiner then runs with the placeholder one-leaf tree and does not verify the GroupInfo signature, so the
-// Signer field of the GroupInfo is not checked against any tree. mutate, when not nil, runs after the commit
-// is merged and before the Welcome is created.
-func welcomeWithoutRatchetTree(t *testing.T, mutate func(*Group)) (*Welcome, *testUser) {
-	t.Helper()
-	alice := newTestUser(t, "alice")
-	bob := newTestUser(t, "bob")
-	groupID, err := NewGroupIDRandom()
-	if err != nil {
-		t.Fatalf("NewGroupIDRandom: %v", err)
-	}
-	aliceGroup, err := NewGroup(groupID, ciphersuite.MLS128DHKEMP256, alice.kp, alice.priv)
-	if err != nil {
-		t.Fatalf("NewGroup: %v", err)
-	}
-	if _, err := aliceGroup.AddMember(bob.kp); err != nil {
+	alice := newJoinTestMember(t, "alice")
+	bob := newJoinTestMember(t, "bob")
+	creator := createJoinTestGroup(t, alice)
+	if _, err := creator.AddMember(bob.kp); err != nil {
 		t.Fatalf("AddMember: %v", err)
 	}
-	sc, err := aliceGroup.Commit(alice.sigPriv, alice.sigPub, nil)
+	staged, err := creator.Commit(alice.sig, alice.sig.PublicKey(), nil)
 	if err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
-	joinerSecret := sc.JoinerSecret()
-	if err := aliceGroup.MergeCommit(sc); err != nil {
+	joinerSecret := staged.JoinerSecret()
+	if err := creator.MergeCommit(staged); err != nil {
 		t.Fatalf("MergeCommit: %v", err)
 	}
-	if mutate != nil {
-		mutate(aliceGroup)
-	}
-	// An Add-only commit carries no UpdatePath, so it has no path_secret of its own. The Welcome gets an
-	// explicit one, which is what a crafted Welcome may carry, so the joiner reaches the committer's
-	// direct-path step.
-	welcome, err := aliceGroup.CreateWelcomeWithOpts(
-		[]*keypackages.KeyPackage{bob.kp},
-		alice.sigPriv,
+	welcome, err := creator.CreateWelcomeWithOpts([]*keypackages.KeyPackage{bob.kp}, alice.sig,
 		WithJoinerSecret(joinerSecret),
-		WithPathSecret(make([]byte, 32)),
-		WithStagedCommit(sc),
+		WithStagedCommit(staged),
 		WithGroupInfoOptions(WithRatchetTree(false)),
 	)
 	if err != nil {
 		t.Fatalf("CreateWelcomeWithOpts: %v", err)
 	}
-	return welcome, bob
-}
-
-// TestJoinFromWelcomeRejectsSignerOutsideTree checks that a Welcome without a ratchet_tree extension and with
-// a Signer that is not a leaf of the placeholder one-leaf tree is refused with ErrSignerLeafMissing. The
-// join used to take the direct path of that Signer, which was nil, and panic when it sliced it.
-func TestJoinFromWelcomeRejectsSignerOutsideTree(t *testing.T) {
-	t.Parallel()
-	welcome, bob := welcomeWithoutRatchetTree(t, func(g *Group) { g.ownLeafIndex = 7 })
-	if _, err := joinWithDeadline(t, welcome, bob.kp, bob.priv); !errors.Is(err, ErrSignerLeafMissing) {
-		t.Fatalf("JoinFromWelcome err = %v, want ErrSignerLeafMissing", err)
-	}
-}
-
-// TestJoinFromWelcomeWithoutRatchetTreeAcceptsSignerZero checks that the same Welcome still joins when the
-// Signer is leaf 0, which the placeholder tree has.
-func TestJoinFromWelcomeWithoutRatchetTreeAcceptsSignerZero(t *testing.T) {
-	t.Parallel()
-	welcome, bob := welcomeWithoutRatchetTree(t, nil)
-	joined, err := joinWithDeadline(t, welcome, bob.kp, bob.priv)
+	parsed, err := UnmarshalWelcome(welcome.Marshal())
 	if err != nil {
-		t.Fatalf("JoinFromWelcome(signer 0, no ratchet_tree) err = %v", err)
+		t.Fatalf("UnmarshalWelcome: %v", err)
 	}
-	if joined == nil {
-		t.Fatal("JoinFromWelcome(signer 0, no ratchet_tree) returned a nil group")
+	return parsed, creator, bob
+}
+
+func TestJoinFromWelcomeRequiresRatchetTree(t *testing.T) {
+	welcome, _, bob := welcomeWithSeparateTree(t)
+	joiners := []struct {
+		name string
+		join func() (*Group, error)
+	}{
+		{"default", func() (*Group, error) { return JoinFromWelcome(welcome, bob.kp, bob.priv, nil) }},
+		{"context", func() (*Group, error) { return JoinFromWelcomeWithContext(t.Context(), welcome, bob.kp, bob.priv, nil) }},
+		{"options", func() (*Group, error) { return JoinFromWelcomeWithOptions(t.Context(), welcome, bob.kp, bob.priv, nil) }},
+	}
+	for _, tc := range joiners {
+		t.Run(tc.name, func(t *testing.T) {
+			joined, err := tc.join()
+			if joined != nil || !errors.Is(err, ErrRatchetTreeMissing) {
+				t.Fatalf("join without a ratchet tree: got %v, want ErrRatchetTreeMissing", err)
+			}
+			if welcome.GroupInfo != nil {
+				t.Fatal("failed join mutated Welcome.GroupInfo")
+			}
+		})
+	}
+}
+
+func TestJoinFromWelcomeMatchesSeparatelyDeliveredTree(t *testing.T) {
+	welcome, creator, bob := welcomeWithSeparateTree(t)
+	unrelated := createJoinTestGroup(t, newJoinTestMember(t, "carol"))
+	join := func(tree []byte) (*Group, error) {
+		return JoinFromWelcomeWithOptions(t.Context(), welcome, bob.kp, bob.priv, nil, WithExternalRatchetTree(tree))
+	}
+	if joined, err := join(unrelated.MarshalRatchetTreeRFC()); joined != nil || !errors.Is(err, ErrTreeHashMismatch) {
+		t.Fatalf("join with a different group's tree: got %v, want ErrTreeHashMismatch", err)
+	}
+	joined, err := join(creator.MarshalRatchetTreeRFC())
+	if err != nil {
+		t.Fatalf("join with the matching tree: %v", err)
+	}
+	if joined.OwnLeafIndex() != 1 {
+		t.Fatalf("joiner leaf = %d, want 1", joined.OwnLeafIndex())
+	}
+	if !bytes.Equal(joined.EpochAuthenticator(), creator.EpochAuthenticator()) {
+		t.Fatal("epoch authenticators differ after join")
+	}
+}
+
+func TestWelcomeJoinKeepsOnlyNextInitSecret(t *testing.T) {
+	welcome, creator, bob := welcomeWithSeparateTree(t)
+	joined, err := JoinFromWelcomeWithOptions(t.Context(), welcome, bob.kp, bob.priv, nil,
+		WithExternalRatchetTree(creator.MarshalRatchetTreeRFC()))
+	if err != nil {
+		t.Fatalf("join with matching tree: %v", err)
+	}
+	if joined.keySchedule.GetRawPskSecret() != nil {
+		t.Fatal("joined group still holds the temporary schedule's raw PSK secret")
+	}
+	if !bytes.Equal(joined.keySchedule.InitSecret().AsSlice(), joined.epochSecrets.InitSecret.AsSlice()) {
+		t.Fatal("joined group did not retain the next init secret")
 	}
 }

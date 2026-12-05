@@ -124,25 +124,25 @@ func TestWelcomeUnsupportedCipherSuite(t *testing.T) {
 		})
 	}
 
-	// Control: the cipher_suite 1 vector of the interop Welcome set must still join.
-	t.Run("control/welcome.json-cs1", func(t *testing.T) {
-		data, err := os.ReadFile("../testdata/mls-interop-testvectors/test-vectors/welcome.json")
+	// Control: a supported cipher suite can still join with the tree delivered separately.
+	t.Run("control/passive-client-welcome.json-cs1", func(t *testing.T) {
+		data, err := os.ReadFile("../testdata/mls-interop-testvectors/test-vectors/passive-client-welcome.json")
 		if err != nil {
-			t.Skipf("welcome.json not found: %v", err)
+			t.Skipf("passive-client-welcome.json not found: %v", err)
 		}
-		var vectors []welcomeVector
+		var vectors []passiveClientWelcomeVector
 		if err := json.Unmarshal(data, &vectors); err != nil {
-			t.Fatalf("parse welcome.json: %v", err)
+			t.Fatalf("parse passive-client-welcome.json: %v", err)
 		}
 		idx := -1
 		for i, v := range vectors {
-			if v.CipherSuite == uint16(ciphersuite.MLS128DHKEMX25519) {
+			if v.CipherSuite == uint16(ciphersuite.MLS128DHKEMX25519) && v.RatchetTree != "" && len(v.ExternalPsks) == 0 {
 				idx = i
 				break
 			}
 		}
 		if idx < 0 {
-			t.Skip("welcome.json has no cipher_suite 1 vector")
+			t.Skip("passive-client-welcome.json has no cipher_suite 1 vector with a separate tree and no PSKs")
 		}
 		v := vectors[idx]
 
@@ -167,8 +167,9 @@ func TestWelcomeUnsupportedCipherSuite(t *testing.T) {
 			t.Fatalf("UnmarshalWelcome: %v", err)
 		}
 		privKeys := &keypackages.KeyPackagePrivateKeys{InitKey: initPriv}
-		if _, err := JoinFromWelcome(welcome, kp, privKeys, nil); err != nil {
-			t.Fatalf("JoinFromWelcome: %v", err)
+		tree := WithExternalRatchetTree(mustDecodeHexBytes(t, v.RatchetTree))
+		if _, err := JoinFromWelcomeWithOptions(t.Context(), welcome, kp, privKeys, nil, tree); err != nil {
+			t.Fatalf("JoinFromWelcomeWithOptions: %v", err)
 		}
 	})
 }

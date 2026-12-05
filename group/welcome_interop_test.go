@@ -74,21 +74,17 @@ func TestWelcomeVectors(t *testing.T) {
 				t.Fatalf("UnmarshalWelcome: %v", err)
 			}
 
-			group, err := JoinFromWelcome(welcome, kp, privKeys, nil)
+			// These vectors carry a signer key and exercise Welcome decryption and GroupInfo signatures.
+			opened, err := openWelcome(t.Context(), welcome, kp, privKeys, nil)
 			if err != nil {
-				t.Fatalf("JoinFromWelcome: %v", err)
+				t.Fatalf("openWelcome: %v", err)
 			}
-			if group == nil {
-				t.Fatal("expected non-nil group")
-			}
-			if welcome.GroupInfo == nil {
-				t.Fatal("expected welcome.GroupInfo to be populated")
-			}
+			groupInfo := opened.groupInfo
 
 			signerPubBytes := mustDecodeHexBytes(t, v.SignerPub)
 			signerPub := ciphersuite.NewMLSSignaturePublicKey(signerPubBytes, cs.SignatureScheme())
-			sig := ciphersuite.NewSignature(welcome.GroupInfo.Signature)
-			if err := ciphersuite.VerifyWithLabel(signerPub, "GroupInfoTBS", welcome.GroupInfo.MarshalTBS(), sig); err != nil {
+			sig := ciphersuite.NewSignature(groupInfo.Signature)
+			if err := ciphersuite.VerifyWithLabel(signerPub, "GroupInfoTBS", groupInfo.MarshalTBS(), sig); err != nil {
 				t.Fatalf("group info signature sametch with signer_pub: %v", err)
 			}
 		})

@@ -46,6 +46,8 @@ Recommended message classes to fan out:
 
 A delivery service that fans a message out to every member, the sender included, makes the sender receive its own message. A sender deletes the secrets of what it sends (RFC 9420 §9.2), so for its own `PrivateMessage` `ReceiveMessage` and `ProcessCommit` return an error that wraps `framing.ErrOwnMessage`. Drop such messages, or filter them out by sender before processing.
 
+A Welcome join requires the group's ratchet tree. If its GroupInfo carries the `ratchet_tree` extension, use `Client.JoinGroup` or `Client.JoinGroupWithPSKs`. If your delivery service sends the tree separately, pass its serialized bytes to `Client.JoinGroupWithRatchetTree`. Low-level callers can pass `group.WithExternalRatchetTree` to `group.JoinFromWelcomeWithOptions`. When the tree is missing, check for `group.ErrRatchetTreeMissing` with `errors.Is`.
+
 ## Ordering
 
 Best results come from processing commit messages in delivery order per group.
