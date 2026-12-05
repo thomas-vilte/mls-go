@@ -16,6 +16,7 @@
 package secrettree
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 
@@ -744,6 +745,9 @@ func (ls *LeafSecret) HandshakeNonce(generation uint32) ([]byte, error) {
 //
 // Returns the 16-byte encryption key, or an error if derivation fails.
 func (ls *LeafSecret) EncryptionKey(seqNum uint64) ([]byte, error) {
+	if err := checkSequence(seqNum); err != nil {
+		return nil, err
+	}
 	return ls.ApplicationKey(uint32(seqNum))
 }
 
@@ -758,12 +762,27 @@ func (ls *LeafSecret) EncryptionKey(seqNum uint64) ([]byte, error) {
 //
 // Returns the 12-byte nonce for AES-GCM, or an error if derivation fails.
 func (ls *LeafSecret) Nonce(seqNum uint64) ([]byte, error) {
+	if err := checkSequence(seqNum); err != nil {
+		return nil, err
+	}
 	return ls.ApplicationNonce(uint32(seqNum))
 }
 
 // maxAEADSequence is the maximum AEAD nonce counter for AES-GCM (2^32 − 1).
 // Exceeding this risks nonce reuse per NIST SP 800-38D and RFC 9420 §15.2.
 const maxAEADSequence uint64 = (1 << 32) - 1
+
+// errSequenceBeyondLimit is returned for a sequence number that does not fit the 32-bit generation.
+var errSequenceBeyondLimit = errors.New("sequence number exceeds the AEAD limit")
+
+// checkSequence validates the sequence number before converting it to a 32-bit generation
+// (RFC 9420 §9.1).
+func checkSequence(seqNum uint64) error {
+	if seqNum > maxAEADSequence {
+		return fmt.Errorf("%w: %d > %d, advance the epoch before sending", errSequenceBeyondLimit, seqNum, maxAEADSequence)
+	}
+	return nil
+}
 
 // IsSequenceExhausted reports whether the next send would exceed the AEAD
 // nonce limit, which would cause nonce reuse and break security guarantees.
@@ -892,6 +911,9 @@ func (ls *LeafSecret) DeleteLeaf() {
 //
 //nolint:gocritic // Keep separate []byte parameters for clarity
 func (ls *LeafSecret) Encrypt(plaintext []byte, aad []byte, seqNum uint64) ([]byte, error) {
+	if err := checkSequence(seqNum); err != nil {
+		return nil, err
+	}
 	key, err := ls.ApplicationKey(uint32(seqNum))
 	if err != nil {
 		return nil, fmt.Errorf("getting encryption key: %w", err)
@@ -919,6 +941,9 @@ func (ls *LeafSecret) Encrypt(plaintext []byte, aad []byte, seqNum uint64) ([]by
 //
 //nolint:gocritic // Keep separate []byte parameters for clarity
 func (ls *LeafSecret) Decrypt(ciphertext []byte, aad []byte, seqNum uint64) ([]byte, error) {
+	if err := checkSequence(seqNum); err != nil {
+		return nil, err
+	}
 	gen := uint32(seqNum)
 	if err := ls.CheckGenerationUnused(gen, false); err != nil {
 		return nil, err
