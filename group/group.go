@@ -1083,12 +1083,10 @@ func (g *Group) CommitWithContext(
 		Extensions:              newExtensions,
 	}
 
-	// Advance the key schedule to compute the next epoch confirmation_key.
-	// Clone InitSecret so the staging computation does not consume it: if this
-	// commit is later discarded (DS picks a competing commit), the original
-	// InitSecret must remain intact to process the winning commit.
+	// NewKeySchedule copies InitSecret so the current epoch remains usable while the commit is staged.
 	newGCBytes := newGC.Marshal()
-	newKS := schedule.NewKeySchedule(g.cipherSuite, g.epochSecrets.InitSecret.Clone())
+	newKS := schedule.NewKeySchedule(g.cipherSuite, g.epochSecrets.InitSecret)
+	defer newKS.Zero()
 	newKS.SetCommitSecret(commitSecret)
 	joinerSecretVal, err := newKS.ComputeJoinerSecret(newGCBytes)
 	if err != nil {
@@ -2151,7 +2149,7 @@ func (g *Group) atomicCommit(apply func() error) error {
 		snap.restore(g)
 		return err
 	}
-	snap.discard()
+	snap.discard(g)
 	return nil
 }
 
@@ -2223,11 +2221,28 @@ func (s *commitSnapshot) restore(g *Group) {
 	g.state = s.state
 }
 
-// discard erases the copied path keys once the commit is accepted. The group now holds the new keys, so
-// the copies are only kept for a possible rollback. The leaf keys are shared with the group, not copied, and
-// setMyLeafEncryptionKey has already erased the ones that the commit replaced, so they are not erased here.
-func (s *commitSnapshot) discard() {
+// discard erases snapshot copies of path keys and retired epoch material after a successful commit.
+// The snapshot remains available for rollback until the commit succeeds.
+func (s *commitSnapshot) discard(g *Group) {
 	zeroPathKeys(s.pathNodePrivKeys)
+	if s.epochSecrets == nil || s.epochSecrets == g.epochSecrets {
+		return
+	}
+
+	// The history keeps the previous tree and sender data secret for late messages. Detach the tree's
+	// root before erasing the rest of the epoch secrets and the previous key schedule.
+	s.secretTree.Detach()
+	obsolete := *s.epochSecrets
+	obsolete.SenderDataSecret = nil
+	obsolete.Zero()
+	s.keySchedule.Zero()
+
+	for epoch, entry := range s.epochHistory {
+		if _, retained := g.epochHistory[epoch]; !retained {
+			entry.SenderDataSecret.SecureZero()
+			entry.SecretTree.Zero()
+		}
+	}
 }
 
 // cloneBytesForCommit copies b and keeps nil as nil, so the serialized state is unchanged.
@@ -2644,6 +2659,7 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 		newGCBytes := g.groupContext.Marshal()
 		// Derive epoch secrets for the new epoch
 		newKS := schedule.NewKeySchedule(g.cipherSuite, initSecretForNewEpoch)
+		defer newKS.Zero()
 		newKS.SetCommitSecret(commitSecret)
 		if _, err = newKS.ComputeJoinerSecret(newGCBytes); err != nil {
 			return fmt.Errorf("computing joiner secret: %w", err)

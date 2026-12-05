@@ -15,6 +15,7 @@ package group
 //	go test -run TestEpochHistory ./group/...
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
@@ -115,10 +116,9 @@ func TestEpochHistory_NeverExceedsMaxDuringEarlyEpochs(t *testing.T) {
 	}
 }
 
-// TestEpochHistory_OldEntriesEvicted verifies that an entry for epoch N is
-// removed once the group advances far enough that epoch N falls below the
-// retention window.
-func TestEpochHistory_OldEntriesEvicted(t *testing.T) {
+// TestEpochHistoryErasesEvictedSecrets checks that an epoch leaving the
+// retention window is removed and its decryption material is erased.
+func TestEpochHistoryErasesEvictedSecrets(t *testing.T) {
 	t.Parallel()
 
 	g, privKeys := newSingleMemberGroup(t, "alice")
@@ -128,8 +128,9 @@ func TestEpochHistory_OldEntriesEvicted(t *testing.T) {
 	advanceEpoch(t, g, privKeys) // now at epoch 1, history = {0}
 
 	// Confirm epoch 0 is in history.
-	if _, ok := g.epochHistory[evictTarget]; !ok {
-		t.Fatalf("epoch %d not in history after one advance - test precondition broken", evictTarget)
+	history := g.epochHistory[evictTarget]
+	if history == nil {
+		t.Fatalf("epoch %d not in history after one advance", evictTarget)
 	}
 
 	// Advance maxCachedEpochs more times to push epoch 0 out of the window.
@@ -138,10 +139,13 @@ func TestEpochHistory_OldEntriesEvicted(t *testing.T) {
 	}
 
 	if _, ok := g.epochHistory[evictTarget]; ok {
-		t.Errorf(
-			"epoch %d still in history after advancing %d more epochs - old entry was not evicted",
-			evictTarget, maxCachedEpochs,
-		)
+		t.Fatalf("epoch %d still in history after eviction", evictTarget)
+	}
+	if senderData := history.SenderDataSecret.AsSlice(); len(senderData) == 0 || !bytes.Equal(senderData, make([]byte, len(senderData))) {
+		t.Error("evicted epoch's sender data secret was not erased")
+	}
+	if saved := history.SecretTree.MarshalFull(); saved == nil || len(saved.EncryptionSecret) == 0 || !bytes.Equal(saved.EncryptionSecret, make([]byte, len(saved.EncryptionSecret))) {
+		t.Error("evicted epoch's secret tree root was not erased")
 	}
 }
 

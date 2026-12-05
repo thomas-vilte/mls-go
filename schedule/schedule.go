@@ -162,6 +162,19 @@ func NewKeyScheduleFromEpochSecret(cs ciphersuite.CipherSuite, epochSecret *ciph
 	}
 }
 
+// Zero erases the secrets held by the schedule, including any secrets whose ownership it took.
+func (ks *KeySchedule) Zero() {
+	if ks == nil {
+		return
+	}
+	for _, secret := range []*ciphersuite.Secret{
+		ks.initSecret, ks.commitSecret, ks.joinerSecret, ks.rawPskSecret, ks.pskSecret, ks.welcomeSecret, ks.epochSecret,
+	} {
+		secret.SecureZero()
+	}
+	*ks = KeySchedule{ciphersuite: ks.ciphersuite}
+}
+
 // InitSecret returns the init_secret.
 func (ks *KeySchedule) InitSecret() *ciphersuite.Secret {
 	return ks.initSecret
