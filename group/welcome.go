@@ -676,7 +676,8 @@ func (g *Group) createWelcome(
 	}, nil
 }
 
-// JoinFromWelcome allows a new member to join using a Welcome.
+// JoinFromWelcome allows a new member to join using a Welcome with its ratchet_tree extension.
+// For a separately delivered tree, use [JoinFromWelcomeWithOptions] with [WithExternalRatchetTree].
 func JoinFromWelcome(
 	welcome *Welcome,
 	myKeyPackage *keypackages.KeyPackage,
@@ -718,14 +719,21 @@ func JoinFromWelcomeWithOptions(
 	return joinFromWelcome(ctx, welcome, myKeyPackage, myPrivateKeys, externalPsks, cfg)
 }
 
-func joinFromWelcome(
+type openedWelcome struct {
+	groupSecrets *Secrets
+	groupInfo    *Info
+	psks         []schedule.Psk
+	operationPSK *PskID
+}
+
+// openWelcome decrypts the Welcome. The caller verifies the tree and GroupInfo before joining.
+func openWelcome(
 	ctx context.Context,
 	welcome *Welcome,
 	myKeyPackage *keypackages.KeyPackage,
 	myPrivateKeys *keypackages.KeyPackagePrivateKeys,
 	externalPsks map[string][]byte,
-	cfg *joinConfig,
-) (*Group, error) {
+) (*openedWelcome, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -789,9 +797,7 @@ func joinFromWelcome(
 		return nil, fmt.Errorf("welcome requires %d PSK(s) but no PSK store was provided: %w", len(groupSecrets.Psks), ErrWelcomeMissingPSK)
 	}
 	var psks []schedule.Psk
-	// operationPSKs counts resumption PSKs with usage reinit or branch (RFC 9420 §11.2, §11.3), and
-	// operationPSK is the one the Welcome carries.
-	operationPSKs := 0
+	// A Welcome may carry at most one reinit or branch resumption PSK.
 	var operationPSK *PskID
 	for _, pskRef := range groupSecrets.Psks {
 		var pskBytes []byte
@@ -802,12 +808,11 @@ func joinFromWelcome(
 			switch schedule.ResumptionPSKUsage(pskRef.Usage) {
 			case schedule.ResumptionUsageApplication:
 			case schedule.ResumptionUsageReinit, schedule.ResumptionUsageBranch:
-				operationPSKs++
-				ref := pskRef
-				operationPSK = &ref
-				if operationPSKs > 1 {
+				if operationPSK != nil {
 					return nil, fmt.Errorf("welcome carries more than one reinit or branch resumption PSK: %w", ErrWelcomeInvalidPSK)
 				}
+				ref := pskRef
+				operationPSK = &ref
 			default:
 				return nil, fmt.Errorf("welcome resumption PSK with undefined usage %d (RFC 9420 §8.4): %w", pskRef.Usage, ErrWelcomeInvalidPSK)
 			}
@@ -902,74 +907,76 @@ func joinFromWelcome(
 			ErrWelcomeCipherSuiteMismatch, uint16(welcome.CipherSuite), uint16(groupInfo.GroupContext.CipherSuite))
 	}
 
-	// Reconstruct ratchet tree: first look for ratchet_tree extension,
-	// otherwise use the tree in memory (for tests), otherwise create empty tree.
-	// treeFromExtension tracks whether we obtained the tree from the GroupInfo extension,
-	// which is required for the RFC §12.4.3.1 tree_hash verification.
-	ratchetTree := groupInfo.RatchetTree
-	treeFromExtension := ratchetTree != nil
+	return &openedWelcome{
+		groupSecrets: groupSecrets,
+		groupInfo:    groupInfo,
+		psks:         psks,
+		operationPSK: operationPSK,
+	}, nil
+}
+
+func joinFromWelcome(
+	ctx context.Context,
+	welcome *Welcome,
+	myKeyPackage *keypackages.KeyPackage,
+	myPrivateKeys *keypackages.KeyPackagePrivateKeys,
+	externalPsks map[string][]byte,
+	cfg *joinConfig,
+) (*Group, error) {
+	opened, err := openWelcome(ctx, welcome, myKeyPackage, myPrivateKeys, externalPsks)
+	if err != nil {
+		return nil, err
+	}
+	groupSecrets, groupInfo := opened.groupSecrets, opened.groupInfo
+	psks, operationPSK := opened.psks, opened.operationPSK
+
+	// The tree may come from the GroupInfo extension or be delivered separately (RFC 9420 §12.4.3.3).
+	var ratchetTree *treesync.RatchetTree
 	var ratchetTreeParseErr error
 	for _, ext := range groupInfo.Extensions {
 		if ext.Type == mlsext.ExtensionTypeRatchetTree {
 			parsed, parseErr := treesync.UnmarshalTreeFromExtension(ext.Data, groupInfo.GroupContext.CipherSuite)
 			if parseErr == nil {
-				// RFC §7.4.1: wire format is minimal (no trailing blanks), but the
-				// internal tree logic assumes power-of-2 leaf count for parent/copath
-				// indexing. Expand unconditionally; TreeHash computes over the full tree.
-				parsed = parsed.ExpandToPowerOf2()
-				ratchetTree = parsed
-				treeFromExtension = true
+				// RFC §7.4.1: wire format is minimal (no trailing blanks), but the internal
+				// tree uses a power-of-two leaf count for parent and copath indexing.
+				ratchetTree = parsed.ExpandToPowerOf2()
 				break
 			}
 			ratchetTreeParseErr = parseErr
 		}
 	}
-	if ratchetTree == nil && ratchetTreeParseErr == nil && cfg != nil && len(cfg.ratchetTree) > 0 {
-		// A tree delivered out of band (WithExternalRatchetTree, RFC 9420 §12.4.3.3) is validated like the extension.
-		parsed, parseErr := treesync.UnmarshalTreeFromExtension(cfg.ratchetTree, groupInfo.GroupContext.CipherSuite)
-		if parseErr != nil {
-			return nil, fmt.Errorf("parsing the ratchet tree given with WithExternalRatchetTree: %w", ErrRatchetTreeUnmarshal)
-		}
-		ratchetTree = parsed.ExpandToPowerOf2()
-		treeFromExtension = true
-	}
 	if ratchetTree == nil {
 		if ratchetTreeParseErr != nil {
 			return nil, fmt.Errorf("parsing ratchet_tree extension: %w", ErrRatchetTreeUnmarshal)
 		}
-		// RFC 9420 §12.4.3.1: a reinit or branch Welcome is checked against the members of the new group, which
-		// needs its tree.
+		if cfg != nil && len(cfg.ratchetTree) > 0 {
+			parsed, parseErr := treesync.UnmarshalTreeFromExtension(cfg.ratchetTree, groupInfo.GroupContext.CipherSuite)
+			if parseErr != nil {
+				return nil, fmt.Errorf("parsing the ratchet tree given with WithExternalRatchetTree: %w", ErrRatchetTreeUnmarshal)
+			}
+			ratchetTree = parsed.ExpandToPowerOf2()
+		}
+	}
+	if ratchetTree == nil {
 		if operationPSK != nil {
 			return nil, fmt.Errorf("welcome with a reinit or branch PSK has no ratchet tree to check (use WithExternalRatchetTree): %w", ErrWelcomeInvalidPSK)
 		}
-		ratchetTree = treesync.NewRatchetTree(1, groupInfo.GroupContext.CipherSuite)
+		return nil, fmt.Errorf("welcome has no ratchet_tree extension (use WithExternalRatchetTree): %w", ErrRatchetTreeMissing)
 	}
 	groupInfo.RatchetTree = ratchetTree
 
-	// RFC §12.4.3.1: verify the integrity of the ratchet tree (tree_hash, leaf
-	// node structure, parent-hash validity, unmerged_leaves). Only checked when
-	// the tree was provided (via extension or pre-populated); if the caller did
-	// not supply a tree, they are responsible for fetching and verifying it.
-	if treeFromExtension {
-		if err := validateJoinedRatchetTree(ratchetTree, groupInfo.GroupContext, welcome.CipherSuite); err != nil {
-			return nil, err
-		}
+	// RFC §12.4.3.1: the joiner verifies the tree and the GroupInfo signature using the signer's leaf.
+	if err := validateJoinedRatchetTree(ratchetTree, groupInfo.GroupContext, welcome.CipherSuite); err != nil {
+		return nil, err
 	}
-
-	// RFC §12.4.3.1: verify GroupInfo signature using the signer's leaf from the tree.
-	// Only verifiable when the ratchet tree was provided (via extension or pre-populated);
-	// if the caller supplied no tree, they are responsible for verifying the signature
-	// using an externally fetched ratchet tree.
-	if treeFromExtension {
-		if err := verifyGroupInfoSignature(groupInfo, ratchetTree); err != nil {
-			return nil, err
-		}
+	if err := verifyGroupInfoSignature(groupInfo, ratchetTree); err != nil {
+		return nil, err
 	}
 
 	// Initialize GroupContext from GroupInfo
 	groupContext := groupInfo.GroupContext
 	// RFC 9420 §12.4.3.1: with a resumption PSK of usage reinit or branch, the GroupInfo epoch MUST be 1.
-	if operationPSKs > 0 && groupContext.Epoch.AsUint64() != 1 {
+	if operationPSK != nil && groupContext.Epoch.AsUint64() != 1 {
 		return nil, fmt.Errorf("welcome with a reinit or branch PSK is for epoch %d, want 1 (RFC 9420 §12.4.3.1): %w", groupContext.Epoch.AsUint64(), ErrWelcomeInvalidPSK)
 	}
 
@@ -990,6 +997,7 @@ func joinFromWelcome(
 		welcome.CipherSuite,
 		ciphersuite.ZeroSecretCS(welcome.CipherSuite),
 	)
+	defer keySchedule.Zero()
 	keySchedule.SetJoinerSecret(ciphersuite.NewSecretForCS(welcome.CipherSuite, groupSecrets.JoinerSecret.AsSlice()))
 
 	_, err = keySchedule.ComputePskSecret(psks)
@@ -1044,10 +1052,8 @@ func joinFromWelcome(
 	if ownLeafMatches > 1 {
 		return nil, fmt.Errorf("own encryption_key matches %d leaves in ratchet tree: %w", ownLeafMatches, ErrDuplicateLeafEncryptionKey)
 	}
-	// RFC §12.4.3.1: must find a leaf matching our KeyPackage; error if the tree was
-	// provided but our leaf is absent. When no tree was provided (fallback), the
-	// joiner must validate via the external ratchet tree they supply later.
-	if treeFromExtension && !ownLeafFound {
+	// RFC §12.4.3.1: the validated tree must contain the leaf from the joiner's KeyPackage.
+	if !ownLeafFound {
 		return nil, fmt.Errorf("own leaf not found in ratchet tree: %w", ErrJoinerLeafNotFound)
 	}
 	// RFC 9420 §12.4.3.1: a reinit or branch Welcome is checked against the old group it names.
@@ -1073,7 +1079,7 @@ func joinFromWelcome(
 		),
 		members:     make(map[LeafNodeIndex]*Member),
 		state:       StateOperational,
-		keySchedule: keySchedule,
+		keySchedule: schedule.NewKeySchedule(welcome.CipherSuite, epochSecrets.InitSecret),
 		proposals:   NewProposalStore(),
 		cachedPsks:  make(map[string][]byte),
 	}
@@ -1095,9 +1101,6 @@ func joinFromWelcome(
 	// these intermediate nodes appears in a copath resolution.
 	if len(groupSecrets.PathSecret) > 0 {
 		committerLeafIdx := treesync.LeafIndex(groupInfo.Signer)
-		// The Signer comes from the GroupInfo, which is not verified when the Welcome has no
-		// ratchet_tree extension. In that case the tree above is a placeholder, and a Signer that
-		// is not one of its leaves has no direct path: reject it instead of walking a nil path.
 		committerDP, dpErr := ratchetTree.DirectPathChecked(committerLeafIdx)
 		if dpErr != nil {
 			return nil, fmt.Errorf("committer direct path: %w: %w", ErrSignerLeafMissing, dpErr)
@@ -1147,16 +1150,6 @@ func joinFromWelcome(
 	for i := treesync.LeafIndex(0); i < treesync.LeafIndex(ratchetTree.NumLeaves); i++ {
 		leaf := ratchetTree.GetLeaf(i)
 		if leaf != nil && leaf.LeafData != nil && leaf.State == treesync.NodeStatePresent {
-			// RFC §12.4.3.1: validate every non-blank LeafNode per §7.3 when the real
-			// ratchet tree was provided. Use context-aware signature check (group_id +
-			// leaf_index) for update/commit leaves. Lifetime is not checked here since
-			// existing group members' leaves may have been issued in a past epoch.
-			if treeFromExtension {
-				if err := treesync.ValidateLeafNodeStructureWithContext(leaf.LeafData, welcome.CipherSuite,
-					groupContext.GroupID.AsSlice(), uint32(i)); err != nil {
-					return nil, fmt.Errorf("invalid leaf node at index %d: %w", i, err)
-				}
-			}
 			leafIdx := LeafNodeIndex(i)
 			group.members[leafIdx] = &Member{
 				LeafIndex:  leafIdx,

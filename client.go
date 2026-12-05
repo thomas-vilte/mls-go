@@ -777,8 +777,19 @@ func (c *Client) InviteMember(ctx context.Context, groupID, memberKeyPackageByte
 // this method has no way to supply the PSK values the joiner must already
 // hold, so it fails with [ErrWelcomePSKNotFound]/[ErrWelcomeMissingPSK] for
 // such Welcomes.
+//
+// The Welcome needs the ratchet_tree extension. For a separately delivered tree, use
+// [Client.JoinGroupWithRatchetTree]. Otherwise the join returns [group.ErrRatchetTreeMissing].
 func (c *Client) JoinGroup(ctx context.Context, welcomeBytes []byte) ([]byte, error) {
-	return c.joinGroupWithPSKs(ctx, welcomeBytes, nil)
+	return c.joinGroupWithPSKs(ctx, welcomeBytes, nil, nil)
+}
+
+// JoinGroupWithRatchetTree joins a Welcome whose ratchet tree is delivered separately
+// (RFC 9420 §12.4.3.3). The tree bytes use the encoding of the ratchet_tree extension
+// and undergo the same validation. See [Client.JoinGroupWithPSKs] for externalPsks,
+// which may be nil if the Welcome references no PSKs.
+func (c *Client) JoinGroupWithRatchetTree(ctx context.Context, welcomeBytes, ratchetTree []byte, externalPsks map[string][]byte) ([]byte, error) {
+	return c.joinGroupWithPSKs(ctx, welcomeBytes, externalPsks, ratchetTree)
 }
 
 // JoinGroupWithPSKs joins a group from a Welcome message that references
@@ -804,10 +815,10 @@ func (c *Client) JoinGroup(ctx context.Context, welcomeBytes []byte) ([]byte, er
 // The Welcome of a reinitialized group returns [ErrReInitJoinUnsupported]; join it with
 // [group.JoinFromWelcomeWithOptions] and a [group.ResumptionContext] that carries the ReInit.
 func (c *Client) JoinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, externalPsks map[string][]byte) ([]byte, error) {
-	return c.joinGroupWithPSKs(ctx, welcomeBytes, externalPsks)
+	return c.joinGroupWithPSKs(ctx, welcomeBytes, externalPsks, nil)
 }
 
-func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, externalPsks map[string][]byte) ([]byte, error) {
+func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, externalPsks map[string][]byte, ratchetTree []byte) ([]byte, error) {
 	c.joinMu.Lock()
 	defer c.joinMu.Unlock()
 	c.mu.Lock()
@@ -840,15 +851,20 @@ func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, ext
 		return nil, err
 	}
 
+	opts := []group.JoinOption{group.WithResumptionContext(c.resumptionContextResolver(ctx))}
+	if len(ratchetTree) > 0 {
+		opts = append(opts, group.WithExternalRatchetTree(ratchetTree))
+	}
 	var joinedGroup *group.Group
 	var matchKey string
 	var joinMatchErr error
 	for key, pe := range pendingKPs {
-		g, joinErr := group.JoinFromWelcomeWithOptions(ctx, welcome, pe.kp, pe.kpPriv, externalPsks,
-			group.WithResumptionContext(c.resumptionContextResolver(ctx)))
+		g, joinErr := group.JoinFromWelcomeWithOptions(ctx, welcome, pe.kp, pe.kpPriv, externalPsks, opts...)
 		if joinErr != nil {
-			// Preserve the error when the Welcome matched a key package but failed the resumption checks.
-			if errors.Is(joinErr, group.ErrWelcomeInvalidPSK) && joinMatchErr == nil {
+			// Preserve resumption and ratchet tree errors from the matching KeyPackage.
+			if joinMatchErr == nil && (errors.Is(joinErr, group.ErrWelcomeInvalidPSK) ||
+				errors.Is(joinErr, group.ErrRatchetTreeMissing) || errors.Is(joinErr, group.ErrRatchetTreeUnmarshal) ||
+				errors.Is(joinErr, group.ErrTreeHashMismatch)) {
 				joinMatchErr = joinErr
 			}
 			continue
