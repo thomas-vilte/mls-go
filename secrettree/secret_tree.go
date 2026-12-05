@@ -46,6 +46,7 @@ type Tree struct {
 	// maxForwardDistance is the forward-jump limit copied into every LeafSecret
 	// created by this tree (see DefaultMaxForwardDistance).
 	maxForwardDistance uint32
+	erased             bool
 }
 
 // LeafSecret holds the per-leaf ratchet state as defined in RFC 9420 §9.1.
@@ -192,6 +193,29 @@ func NewTree(encryptionSecret *ciphersuite.Secret, leafCount uint32, cs ciphersu
 	}, nil
 }
 
+// Detach gives the tree its own copy of the encryption secret so the original can be erased independently.
+func (t *Tree) Detach() {
+	if t == nil || t.erased || t.encryptionSecret == nil {
+		return
+	}
+	t.encryptionSecret = t.encryptionSecret.Clone()
+}
+
+// Zero erases the tree root and the secrets of its cached leaves (RFC 9420 §9.2).
+func (t *Tree) Zero() {
+	if t == nil {
+		return
+	}
+	for _, leaf := range t.leafCache {
+		if leaf != nil {
+			leaf.DeleteLeaf()
+		}
+	}
+	clear(t.leafCache)
+	t.encryptionSecret.SecureZero()
+	t.erased = true
+}
+
 // LeafCount returns the number of leaves in the tree.
 func (t *Tree) LeafCount() uint32 { return t.leafCount }
 
@@ -252,6 +276,9 @@ func (t *Tree) SetMaxForwardDistance(d uint32) error {
 //
 // Returns an error if leafIndex is out of range.
 func (t *Tree) LeafForIndex(leafIndex uint32) (*LeafSecret, error) {
+	if t.erased {
+		return nil, fmt.Errorf("secret tree was erased")
+	}
 	if leafIndex >= t.leafCount {
 		return nil, fmt.Errorf("leaf index %d out of range [0, %d)", leafIndex, t.leafCount)
 	}
