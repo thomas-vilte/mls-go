@@ -792,16 +792,15 @@ func (t *RatchetTree) SubtreeContainsLeaf(idx NodeIndex, leaf LeafIndex) bool {
 	return t.SubtreeContainsLeaf(left, leaf) || t.SubtreeContainsLeaf(right, leaf)
 }
 
-// VerifyParentHashes verifies the parent hashes along the direct path (RFC §7.9.2).
+// VerifyParentHashes verifies the parent hashes along the direct path of leafIdx (RFC 9420 §7.9.2).
 //
-// For each non-blank node N in the direct path (except the root), if N's
-// direct parent P is also non-blank, the parent_hash field stored in N must
-// match ComputeParentHash(P.encryption_key, P.parent_hash, sibling.tree_hash).
+// Starting at the leaf, each non-blank node D must carry the parent hash of its next non-blank ancestor P:
+// ComputeParentHash(P.encryption_key, P.parent_hash, original_sibling_tree_hash(S)), with S the child of P on
+// the copath side. Blank ancestors in between are skipped.
 //
-// When P is blank, the check for N is skipped — blank intermediate nodes
-// occur in trees where the last commit had no UpdatePath (force_path=false),
-// and their parent_hash fields carry the value from a prior epoch that cannot
-// be independently verified by a joiner.
+// This is the check for the committer's leaf right after its UpdatePath was merged, when every link on its
+// path is new. For a leaf whose ancestors were replaced by later commits of other members the chain no longer
+// holds, and the whole tree is checked with VerifyAllParentHashes instead.
 func (t *RatchetTree) VerifyParentHashes(leafIdx LeafIndex) error {
 	if uint64(leafIdx) >= uint64(t.NumLeaves) {
 		return fmt.Errorf("leaf %d outside tree with %d leaves", leafIdx, t.NumLeaves)
@@ -810,43 +809,38 @@ func (t *RatchetTree) VerifyParentHashes(leafIdx LeafIndex) error {
 	if len(path) <= 1 {
 		return nil
 	}
+	leafNode := &t.Nodes[path[0]]
+	if leafNode.State != NodeStatePresent || leafNode.LeafData == nil {
+		return nil
+	}
 
-	for i := 0; i < len(path)-1; i++ {
-		nodeIdx := path[i]
-		parentIdx := path[i+1]
-
-		node := &t.Nodes[nodeIdx]
-		parent := &t.Nodes[parentIdx]
-
-		// Skip blank nodes — they carry no verifiable parent_hash.
-		if node.State != NodeStatePresent {
-			continue
-		}
-		// Skip when the direct parent is blank: the parent_hash stored in node
-		// was set in a previous epoch's UpdatePath and cannot be recomputed
-		// without that epoch's tree state.
+	// RFC 9420 §7.9.2: the parent_hash of a node D matches the next non-blank ancestor P, with S the child of P
+	// on the copath side, hashed as original_sibling_tree_hash. A blank ancestor between them was not on the
+	// filtered direct path, so the walk goes through it, as VerifyAllParentHashes does. Skipping the link
+	// whenever the direct parent is blank accepted any parent_hash for D.
+	d := path[0]
+	for j := 1; j < len(path); j++ {
+		parent := &t.Nodes[path[j]]
 		if parent.State != NodeStatePresent {
 			continue
 		}
-
 		var parentKey []byte
 		if parent.EncryptionKey != nil {
 			parentKey = parent.EncryptionKey.Bytes()
 		}
-		siblingIdx := t.GetSibling(nodeIdx)
-		siblingHash := t.HashNode(siblingIdx)
+		siblingHash := t.originalSiblingTreeHash(t.GetSibling(path[j-1]), parent.UnmergedLeaves)
 		expected := ComputeParentHash(parentKey, parent.ParentHash, siblingHash, t.hashFunc())
 
 		var actual []byte
-		if IsLeaf(nodeIdx) && node.LeafData != nil {
-			actual = node.LeafData.ParentHash
+		if IsLeaf(d) && t.Nodes[d].LeafData != nil {
+			actual = t.Nodes[d].LeafData.ParentHash
 		} else {
-			actual = node.ParentHash
+			actual = t.Nodes[d].ParentHash
 		}
-
 		if !bytes.Equal(expected, actual) {
-			return fmt.Errorf("parent hash mismatch at node %d", nodeIdx)
+			return fmt.Errorf("parent hash mismatch at node %d", d)
 		}
+		d = path[j]
 	}
 
 	return nil
