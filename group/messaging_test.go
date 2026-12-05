@@ -18,7 +18,7 @@ func tamperApplicationMessageSignature(t *testing.T, senderGroup *Group, pm *fra
 	ac, err := framing.Decrypt(pm, framing.DecryptParams{
 		CipherSuite:      senderGroup.cipherSuite,
 		SenderDataSecret: senderGroup.epochSecrets.SenderDataSecret,
-		SecretTree:       senderGroup.secretTree,
+		SecretTree:       copyOfSecretTree(t, senderGroup),
 		GroupContext:     senderGroup.groupContext.Marshal(),
 	})
 	if err != nil {

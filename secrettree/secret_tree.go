@@ -792,10 +792,63 @@ func (ls *LeafSecret) IsSequenceExhausted() bool {
 }
 
 // NextSequenceNumber returns the current sequence number and increments it.
+//
+// The generation it returns is one this leaf sends with. Nobody decrypts it with this leaf, so it is marked as
+// consumed on both ratchets, and its secrets are deleted when the ratchet moves past it instead of being cached
+// for out-of-order decryption (RFC 9420 §9.1, §9.2).
 func (ls *LeafSecret) NextSequenceNumber() uint64 {
 	seq := ls.sequenceNumber
 	ls.sequenceNumber++
+	ls.markSent(seq)
 	return seq
+}
+
+// FinishSend moves the ratchets past generation seq once the sender has derived the key and nonce it sends
+// with. The generation is marked as consumed, so its secrets are deleted now instead of staying in memory, and
+// in the saved state, until the next send (RFC 9420 §9.2). The last generation of the epoch, 2^32-1, has no
+// successor and stays until the epoch ends.
+func (ls *LeafSecret) FinishSend(seq uint64) error {
+	if seq >= maxAEADSequence || seq != ls.generation {
+		return nil
+	}
+	ls.markSent(seq)
+	return ls.ratchetTo(uint32(seq) + 1)
+}
+
+// SettleSentGenerations deletes the secrets of the generations that leafIndex already sent with, in a state
+// saved before senders moved their ratchet after each send. Such a state keeps the ratchet at the last generation
+// sent, with the sequence number one past it. The generations from the ratchet up to the sequence number are
+// marked as consumed and the ratchet moves past them. A leaf the tree has not derived is left alone.
+func (t *Tree) SettleSentGenerations(leafIndex uint32) error {
+	ls, ok := t.leafCache[leafIndex]
+	if !ok || ls == nil || ls.applicationRatchetSecret == nil || ls.sequenceNumber <= ls.generation {
+		return nil
+	}
+	target := min(ls.sequenceNumber, maxAEADSequence)
+	if target-ls.generation > uint64(ls.maxForwardDistance) {
+		return fmt.Errorf("leaf %d: sequence number %d is more than %d generations ahead of the ratchet (%d)",
+			leafIndex, ls.sequenceNumber, ls.maxForwardDistance, ls.generation)
+	}
+	for g := ls.generation; g < target; g++ {
+		ls.markSent(g)
+	}
+	return ls.ratchetTo(uint32(target))
+}
+
+// markSent marks generation seq, one this leaf sends with, as consumed on both ratchets.
+func (ls *LeafSecret) markSent(seq uint64) {
+	if seq > maxAEADSequence || seq < ls.generation {
+		return
+	}
+	gen := uint32(seq)
+	if ls.usedApplicationGenerations == nil {
+		ls.usedApplicationGenerations = make(map[uint32]struct{})
+	}
+	ls.usedApplicationGenerations[gen] = struct{}{}
+	if ls.usedHandshakeGenerations == nil {
+		ls.usedHandshakeGenerations = make(map[uint32]struct{})
+	}
+	ls.usedHandshakeGenerations[gen] = struct{}{}
 }
 
 // MarkGenerationUsed records that generation gen has been consumed for decryption
@@ -921,6 +974,9 @@ func (ls *LeafSecret) Encrypt(plaintext []byte, aad []byte, seqNum uint64) ([]by
 	nonce, err := ls.ApplicationNonce(uint32(seqNum))
 	if err != nil {
 		return nil, fmt.Errorf("getting nonce: %w", err)
+	}
+	if err := ls.FinishSend(seqNum); err != nil {
+		return nil, err
 	}
 	return ciphersuite.EncryptWithCipherSuite(key, nonce, plaintext, aad, ls.cs)
 }

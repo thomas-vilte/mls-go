@@ -2,6 +2,7 @@ package group
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
@@ -593,87 +594,51 @@ func TestProcessPublicMessage_RejectsCommitWithPath(t *testing.T) {
 	}
 }
 
-// TestProcessPrivateMessage_Proposal tests processing a proposal sent as PrivateMessage.
-func TestProcessPrivateMessage_Proposal(t *testing.T) {
-	credWithKey, _, err := credentials.GenerateCredentialWithKey([]byte("Creator"))
-	if err != nil {
-		t.Fatalf("GenerateCredentialWithKey failed: %v", err)
-	}
-
-	keyPackage, kpPrivKeys, err := keypackages.Generate(credWithKey, keypackages.MLS128DHKEMP256)
-	if err != nil {
-		t.Fatalf("Generate KeyPackage failed: %v", err)
-	}
-
-	groupID, _ := NewGroupIDRandom()
-	group, err := NewGroup(groupID, ciphersuite.MLS128DHKEMP256, keyPackage, kpPrivKeys)
-	if err != nil {
-		t.Fatalf("NewGroup failed: %v", err)
-	}
-
-	// Create Remove proposal (simpler than Add for testing)
-	removeProposal := NewRemoveProposal(group.ownLeafIndex)
-
-	// Encrypt proposal as PrivateMessage
-	sigPrivKey := ciphersuite.NewSignaturePrivateKey(kpPrivKeys.SignatureKey)
-	content := framing.FramedContent{
-		GroupID:           group.groupID.AsSlice(),
-		Epoch:             group.epoch.AsUint64(),
-		Sender:            framing.Sender{Type: framing.SenderTypeMember, LeafIndex: uint32(group.ownLeafIndex)},
-		AuthenticatedData: []byte{},
-		Body:              framing.ProposalBody{Data: ProposalMarshal(removeProposal)},
-	}
-
+// sealPrivateProposal seals proposal as a PrivateMessage from sender's leaf, with a copy of the epoch's secret
+// tree.
+func sealPrivateProposal(t *testing.T, sender *Group, sigPriv *ciphersuite.SignaturePrivateKey, proposal *Proposal) *framing.PrivateMessage {
+	t.Helper()
 	pm, err := framing.Encrypt(framing.EncryptParams{
-		Content:          content,
-		SenderLeafIndex:  uint32(group.ownLeafIndex),
-		CipherSuite:      group.cipherSuite,
-		PaddingSize:      0,
-		SenderDataSecret: group.epochSecrets.SenderDataSecret,
-		SecretTree:       group.secretTree,
-		SigKey:           sigPrivKey,
-		GroupContext:     group.groupContext.Marshal(),
+		Content: framing.FramedContent{
+			GroupID:           sender.groupID.AsSlice(),
+			Epoch:             sender.epoch.AsUint64(),
+			Sender:            framing.Sender{Type: framing.SenderTypeMember, LeafIndex: uint32(sender.ownLeafIndex)},
+			AuthenticatedData: []byte{},
+			Body:              framing.ProposalBody{Data: ProposalMarshal(proposal)},
+		},
+		SenderLeafIndex:  uint32(sender.ownLeafIndex),
+		CipherSuite:      sender.cipherSuite,
+		SenderDataSecret: sender.epochSecrets.SenderDataSecret,
+		SecretTree:       copyOfSecretTree(t, sender),
+		SigKey:           sigPriv,
+		GroupContext:     sender.groupContext.Marshal(),
 	})
 	if err != nil {
 		t.Fatalf("Encrypt failed: %v", err)
 	}
+	return pm
+}
 
-	// Process the PrivateMessage
-	if err := group.ProcessPrivateMessage(pm); err != nil {
+// TestProcessPrivateMessage_Proposal checks that a proposal sent as a PrivateMessage by another member is stored,
+// and that the sender refuses its own copy with framing.ErrOwnMessage.
+func TestProcessPrivateMessage_Proposal(t *testing.T) {
+	aliceGroup, bobGroup, alice, _ := makeTwoMemberGroups(t)
+	pm := sealPrivateProposal(t, aliceGroup, alice.sigPriv, NewRemoveProposal(bobGroup.ownLeafIndex))
+	if err := bobGroup.ProcessPrivateMessage(pm); err != nil {
 		t.Fatalf("ProcessPrivateMessage failed: %v", err)
 	}
-
-	// Verify proposal was stored
-	if len(group.proposals.Proposals) == 0 {
+	if len(bobGroup.proposals.Proposals) == 0 {
 		t.Error("proposal was not stored")
+	}
+	if err := aliceGroup.ProcessPrivateMessage(pm); !errors.Is(err, framing.ErrOwnMessage) {
+		t.Fatalf("sender ProcessPrivateMessage(own message): err = %v, want framing.ErrOwnMessage", err)
 	}
 }
 
-// TestProcessPrivateMessage_AddProposal tests processing an Add proposal sent as PrivateMessage.
-// This test verifies that ProcessPrivateMessage can handle complex proposals like Add.
+// TestProcessPrivateMessage_AddProposal checks that an Add proposal sent as a PrivateMessage by another member is
+// stored.
 func TestProcessPrivateMessage_AddProposal(t *testing.T) {
-	// Skip this test for now - there's a known issue with Add proposal parsing in PrivateMessage
-	// The issue is in the proposal body decoder for Add proposals which fails to correctly
-	// determine the body boundaries when the KeyPackage is large.
-	// t.Skip()
-
-	credWithKey, _, err := credentials.GenerateCredentialWithKey([]byte("Creator"))
-	if err != nil {
-		t.Fatalf("GenerateCredentialWithKey failed: %v", err)
-	}
-
-	keyPackage, kpPrivKeys, err := keypackages.Generate(credWithKey, keypackages.MLS128DHKEMP256)
-	if err != nil {
-		t.Fatalf("Generate KeyPackage failed: %v", err)
-	}
-
-	groupID, _ := NewGroupIDRandom()
-	group, err := NewGroup(groupID, ciphersuite.MLS128DHKEMP256, keyPackage, kpPrivKeys)
-	if err != nil {
-		t.Fatalf("NewGroup failed: %v", err)
-	}
-
-	// Create a new member to add
+	aliceGroup, bobGroup, alice, _ := makeTwoMemberGroups(t)
 	newCred, _, err := credentials.GenerateCredentialWithKey([]byte("NewMember"))
 	if err != nil {
 		t.Fatalf("GenerateCredentialWithKey failed: %v", err)
@@ -682,41 +647,11 @@ func TestProcessPrivateMessage_AddProposal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate KeyPackage failed: %v", err)
 	}
-
-	// Create Add proposal
-	addProposal := NewAddProposal(newKp)
-
-	// Encrypt proposal as PrivateMessage
-	sigPrivKey := ciphersuite.NewSignaturePrivateKey(kpPrivKeys.SignatureKey)
-	content := framing.FramedContent{
-		GroupID:           group.groupID.AsSlice(),
-		Epoch:             group.epoch.AsUint64(),
-		Sender:            framing.Sender{Type: framing.SenderTypeMember, LeafIndex: uint32(group.ownLeafIndex)},
-		AuthenticatedData: []byte{},
-		Body:              framing.ProposalBody{Data: ProposalMarshal(addProposal)},
-	}
-
-	pm, err := framing.Encrypt(framing.EncryptParams{
-		Content:          content,
-		SenderLeafIndex:  uint32(group.ownLeafIndex),
-		CipherSuite:      group.cipherSuite,
-		PaddingSize:      0,
-		SenderDataSecret: group.epochSecrets.SenderDataSecret,
-		SecretTree:       group.secretTree,
-		SigKey:           sigPrivKey,
-		GroupContext:     group.groupContext.Marshal(),
-	})
-	if err != nil {
-		t.Fatalf("Encrypt failed: %v", err)
-	}
-
-	// Process the PrivateMessage
-	if err := group.ProcessPrivateMessage(pm); err != nil {
+	pm := sealPrivateProposal(t, aliceGroup, alice.sigPriv, NewAddProposal(newKp))
+	if err := bobGroup.ProcessPrivateMessage(pm); err != nil {
 		t.Fatalf("ProcessPrivateMessage failed: %v", err)
 	}
-
-	// Verify proposal was stored
-	if len(group.proposals.Proposals) == 0 {
+	if len(bobGroup.proposals.Proposals) == 0 {
 		t.Error("proposal was not stored")
 	}
 }

@@ -44,6 +44,8 @@ Recommended message classes to fan out:
 - `Welcome` messages for new members
 - application `PrivateMessage`s
 
+A delivery service that fans a message out to every member, the sender included, makes the sender receive its own message. A sender deletes the secrets of what it sends (RFC 9420 §9.2), so for its own `PrivateMessage` `ReceiveMessage` and `ProcessCommit` return an error that wraps `framing.ErrOwnMessage`. Drop such messages, or filter them out by sender before processing.
+
 ## Ordering
 
 Best results come from processing commit messages in delivery order per group.

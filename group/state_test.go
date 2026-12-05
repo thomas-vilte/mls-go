@@ -8,6 +8,7 @@ import (
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
+	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/keypackages"
 )
 
@@ -126,14 +127,22 @@ func TestStateSerialization_RestoredGroupCanOperate(t *testing.T) {
 		t.Fatalf("restored group SendMessage: %v", err)
 	}
 
-	// The original group (same epoch secrets, SecretTree also at gen 0) must
-	// be able to decrypt the message sent by the restored group.
-	plaintext, err := aliceGroup.ReceiveMessage(pm, 0)
+	// The original group holds the same epoch secrets, so a copy of its secret tree opens the message sent by
+	// the restored group. The group itself refuses it: the message comes from its own leaf (RFC 9420 §9.2).
+	ac, err := framing.Decrypt(pm, framing.DecryptParams{
+		CipherSuite:      aliceGroup.cipherSuite,
+		SenderDataSecret: aliceGroup.epochSecrets.SenderDataSecret,
+		SecretTree:       copyOfSecretTree(t, aliceGroup),
+		GroupContext:     aliceGroup.groupContext.Marshal(),
+	})
 	if err != nil {
-		t.Fatalf("original group ReceiveMessage: %v", err)
+		t.Fatalf("decrypting the restored group's message with the original epoch secrets: %v", err)
 	}
-	if string(plaintext) != "hello after restore" {
-		t.Errorf("plaintext mismatch: got %q, want %q", plaintext, "hello after restore")
+	if app, ok := ac.Content.Body.(framing.ApplicationData); !ok || string(app.Data) != "hello after restore" {
+		t.Errorf("plaintext mismatch: got %#v, want %q", ac.Content.Body, "hello after restore")
+	}
+	if _, err := aliceGroup.ReceiveMessage(pm, 0); !errors.Is(err, framing.ErrOwnMessage) {
+		t.Fatalf("original group ReceiveMessage(own leaf): err = %v, want framing.ErrOwnMessage", err)
 	}
 
 	// Both groups must derive the same export secret.

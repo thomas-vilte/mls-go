@@ -213,6 +213,7 @@ func (g *Group) ReceiveMessage(
 		SecretTree:       g.secretTree,
 		SigPubKey:        sigPubKey,
 		GroupContext:     g.groupContext.Marshal(),
+		OwnLeafIndex:     g.ownLeafPtr(),
 	})
 	if err != nil {
 		return nil, &ErrDecryptionFailed{Reason: "message", Err: err}
@@ -295,6 +296,7 @@ func (g *Group) ReceiveApplicationMessage(pm *framing.PrivateMessage) (plaintext
 			return senderErr
 		},
 		GroupContext: groupContextBytes,
+		OwnLeafIndex: g.ownLeafPtr(),
 	})
 	if decErr != nil {
 		if senderErr != nil {

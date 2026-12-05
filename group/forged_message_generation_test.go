@@ -24,7 +24,7 @@ func sealPrivateMessage(t *testing.T, g *Group, sigKey *ciphersuite.SignaturePri
 		SenderLeafIndex:  leaf,
 		CipherSuite:      g.cipherSuite,
 		SenderDataSecret: g.epochSecrets.SenderDataSecret,
-		SecretTree:       g.secretTree,
+		SecretTree:       copyOfSecretTree(t, g),
 		SigKey:           sigKey,
 		GroupContext:     g.groupContext.Marshal(),
 	})
