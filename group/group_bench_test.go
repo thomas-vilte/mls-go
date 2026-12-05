@@ -133,10 +133,59 @@ func BenchmarkSendMessage(b *testing.B) {
 	}
 }
 
+// setupBenchPair creates a group with n members (the creator is leaf 0) and adds one more member who joins from a
+// Welcome. It returns the creator, the creator's signature key and the joined member, which receives what the
+// creator sends.
+func setupBenchPair(b *testing.B, n int) (creator *Group, creatorSig *ciphersuite.SignaturePrivateKey, peer *Group) {
+	b.Helper()
+	creator, creatorSig = setupBenchGroup(b, n)
+	cred, _, err := credentials.GenerateCredentialWithKey([]byte("BenchPeer"))
+	if err != nil {
+		b.Fatalf("GenerateCredentialWithKey: %v", err)
+	}
+	kp, kpPriv, err := keypackages.Generate(cred, keypackages.MLS128DHKEMP256)
+	if err != nil {
+		b.Fatalf("Generate: %v", err)
+	}
+	if _, err := creator.AddMember(kp); err != nil {
+		b.Fatalf("AddMember: %v", err)
+	}
+	staged, err := creator.Commit(creatorSig, creatorSig.PublicKey(), nil)
+	if err != nil {
+		b.Fatalf("Commit: %v", err)
+	}
+	joinerSecret := staged.JoinerSecret()
+	if err := creator.MergeCommit(staged); err != nil {
+		b.Fatalf("MergeCommit: %v", err)
+	}
+	welcome, err := creator.CreateWelcomeWithOpts(
+		[]*keypackages.KeyPackage{kp},
+		creatorSig,
+		WithJoinerSecret(joinerSecret),
+		WithPSKIDs(staged.PskIDs()),
+		WithPSKSecret(staged.RawPskSecret()),
+		WithStagedCommit(staged),
+	)
+	if err != nil {
+		b.Fatalf("CreateWelcomeWithOpts: %v", err)
+	}
+	parsed, err := UnmarshalWelcome(welcome.Marshal())
+	if err != nil {
+		b.Fatalf("UnmarshalWelcome: %v", err)
+	}
+	peer, err = JoinFromWelcome(parsed, kp, kpPriv, nil)
+	if err != nil {
+		b.Fatalf("JoinFromWelcome: %v", err)
+	}
+	return creator, creatorSig, peer
+}
+
+// BenchmarkReceiveMessage measures ReceiveMessage on a member that did not send the message. A member refuses its
+// own PrivateMessage with framing.ErrOwnMessage, so the receiver is a second member that joined from a Welcome.
 func BenchmarkReceiveMessage(b *testing.B) {
 	for _, n := range benchMemberSizes {
 		b.Run(fmt.Sprintf("members=%d", n), func(b *testing.B) {
-			g, sigPriv := setupBenchGroup(b, n)
+			sender, sigPriv, receiver := setupBenchPair(b, n)
 
 			data := make([]byte, 1024)
 			if _, err := rand.Read(data); err != nil {
@@ -145,16 +194,15 @@ func BenchmarkReceiveMessage(b *testing.B) {
 
 			for b.Loop() {
 				b.StopTimer()
-				// Each iteration needs a fresh ciphertext — the secret tree ratchets
-				// forward on every decryption, so re-using the same ciphertext would
-				// fail on the second iteration with a generation mismatch.
-				pm, err := g.SendMessage(data, sigPriv)
+				// Each iteration needs a fresh ciphertext: the secret tree ratchets forward on every
+				// decryption, so the same ciphertext would fail on the second iteration.
+				pm, err := sender.SendMessage(data, sigPriv)
 				if err != nil {
 					b.Fatalf("SendMessage: %v", err)
 				}
 				b.StartTimer()
 
-				if _, err := g.ReceiveMessage(pm, 0); err != nil {
+				if _, err := receiver.ReceiveMessage(pm, 0); err != nil {
 					b.Fatalf("ReceiveMessage: %v", err)
 				}
 			}

@@ -3007,6 +3007,14 @@ func (g *Group) ProcessPrivateMessage(pm *framing.PrivateMessage) error {
 	}
 }
 
+// ownLeafPtr returns the own leaf index for framing.DecryptParams.OwnLeafIndex. A member does not open its own
+// messages: it deleted their secrets when it sent them (RFC 9420 §9.2), so a copy that comes back is refused
+// with framing.ErrOwnMessage instead of a replay error.
+func (g *Group) ownLeafPtr() *uint32 {
+	v := uint32(g.ownLeafIndex)
+	return &v
+}
+
 // decryptPrivateMessage decrypts a PrivateMessage and returns the AuthenticatedContent
 // along with the sender leaf index extracted from the MLSSenderData.
 func (g *Group) decryptPrivateMessage(pm *framing.PrivateMessage) (*framing.AuthenticatedContent, treesync.LeafIndex, error) {
@@ -3019,6 +3027,7 @@ func (g *Group) decryptPrivateMessage(pm *framing.PrivateMessage) (*framing.Auth
 		SecretTree:       g.secretTree,
 		VerifySignature:  g.VerifySenderSignature,
 		GroupContext:     g.groupContext.Marshal(),
+		OwnLeafIndex:     g.ownLeafPtr(),
 	})
 	if err != nil {
 		return nil, 0, err

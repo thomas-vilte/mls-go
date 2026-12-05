@@ -277,6 +277,11 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 		if err != nil {
 			return nil, fmt.Errorf("restoring secret tree: %w", err)
 		}
+		// A state saved before senders moved their ratchet after each send still holds the secrets of the last
+		// generation this member sent; they are deleted here.
+		if err := st.SettleSentGenerations(state.OwnLeafIndex); err != nil {
+			return nil, fmt.Errorf("restoring secret tree: %w", err)
+		}
 	case epochSecrets != nil && epochSecrets.EncryptionSecret != nil:
 		st, err = secrettree.NewTree(epochSecrets.EncryptionSecret, tree.NumLeaves, cs)
 		if err != nil {

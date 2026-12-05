@@ -1025,12 +1025,14 @@ func (c *Client) ProcessCommit(ctx context.Context, groupID, commitBytes []byte)
 			return fmt.Errorf("secret tree not available for private commit")
 		}
 		// The sender's signature is checked before the generation is consumed (RFC 9420 §6.1, §9.2).
+		ownLeaf := uint32(g.OwnLeafIndex())
 		decrypted, err := framing.Decrypt(privMsg, framing.DecryptParams{
 			CipherSuite:      g.CipherSuite(),
 			SenderDataSecret: g.EpochSecrets().SenderDataSecret,
 			SecretTree:       g.SecretTree(),
 			VerifySignature:  g.VerifySenderSignature,
 			GroupContext:     g.GroupContext().Marshal(),
+			OwnLeafIndex:     &ownLeaf,
 		})
 		if err != nil {
 			c.log(slog.LevelWarn, "processing private commit failed: decrypt error", "group", groupHex(groupID), "error", err)

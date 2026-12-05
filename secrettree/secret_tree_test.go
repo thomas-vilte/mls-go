@@ -226,7 +226,9 @@ func TestEncryptDecrypt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
-	got, err := leaf.Decrypt(ct, aad, seqNum)
+	// The sender deleted the secrets of the generation it sent, so another tree of the epoch opens the message.
+	receiver := receiverLeaf(t, encSecret, 0)
+	got, err := receiver.Decrypt(ct, aad, seqNum)
 	if err != nil {
 		t.Fatalf("Decrypt: %v", err)
 	}
@@ -242,7 +244,8 @@ func TestDecrypt_WrongAAD(t *testing.T) {
 
 	seqNum := leaf.NextSequenceNumber()
 	ct, _ := leaf.Encrypt([]byte("msg"), []byte("aad"), seqNum)
-	if _, err := leaf.Decrypt(ct, []byte("wrong-aad"), seqNum); err == nil {
+	receiver := receiverLeaf(t, encSecret, 0)
+	if _, err := receiver.Decrypt(ct, []byte("wrong-aad"), seqNum); err == nil {
 		t.Error("Decrypt should fail with wrong AAD")
 	}
 }

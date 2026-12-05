@@ -210,6 +210,11 @@ func Encrypt(p EncryptParams) (*PrivateMessage, error) {
 			return nil, fmt.Errorf("framing: deriving handshake content nonce: %w", err)
 		}
 	}
+	// The key and nonce of this generation are derived, so the sender's ratchet moves past it and its secrets
+	// are deleted (RFC 9420 §9.2).
+	if err := leaf.FinishSend(seqNum); err != nil {
+		return nil, fmt.Errorf("framing: advancing the sender ratchet: %w", err)
+	}
 
 	// XOR nonce[:4] with ReuseGuard (RFC §6.3.1)
 	guard := rg.AsSlice()
@@ -290,6 +295,9 @@ type DecryptParams struct {
 	// MLSSenderData (RFC 9420 §6.3.2), the FramedContentTBS bytes and the signature. Its error is
 	// returned by Decrypt unchanged, and the generation is not consumed.
 	VerifySignature func(leafIndex uint32, tbs []byte, signature *ciphersuite.Signature) error
+	// OwnLeafIndex is the leaf of the receiving member. When it is set, a message whose sender is that leaf is
+	// refused with ErrOwnMessage before any key is derived.
+	OwnLeafIndex *uint32
 }
 
 // Decrypt decrypts a PrivateMessage and returns the AuthenticatedContent.
@@ -337,6 +345,9 @@ func Decrypt(pm *PrivateMessage, p DecryptParams) (*AuthenticatedContent, error)
 
 	// Derive the content key and nonce from the SecretTree without moving the ratchet. The ratchet
 	// advances only after the message is authenticated, so a forged message leaves it unchanged.
+	if p.OwnLeafIndex != nil && senderData.LeafIndex == *p.OwnLeafIndex {
+		return nil, ErrOwnMessage
+	}
 	leaf, err := p.SecretTree.LeafForIndex(senderData.LeafIndex)
 	if err != nil {
 		return nil, fmt.Errorf("framing: getting leaf secret: %w", err)
