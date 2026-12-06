@@ -480,13 +480,27 @@ func (t *RatchetTree) AddLeaf(leaf LeafNodeData) (LeafIndex, NodeIndex) {
 	return i, nodeIdx
 }
 
-// addToUnmergedLeaves adds a leaf index to the unmerged_leaves list of all nodes in its direct path.
-// This is required by RFC 9420 §7.8 when a new member is added to the group.
+// addToUnmergedLeaves adds a leaf index to the unmerged_leaves list of the non-blank nodes in its
+// direct path, as RFC 9420 §7.7 requires when a member is added. The index is inserted in order,
+// because §7.1 requires unmerged_leaves to be sorted in increasing order.
 func (t *RatchetTree) addToUnmergedLeaves(leafIdx LeafIndex) {
 	for _, parentIdx := range t.DirectPath(leafIdx) {
-		if !IsLeaf(parentIdx) {
-			t.Nodes[parentIdx].UnmergedLeaves = append(t.Nodes[parentIdx].UnmergedLeaves, leafIdx)
+		node := &t.Nodes[parentIdx]
+		if IsLeaf(parentIdx) || node.State != NodeStatePresent {
+			continue
 		}
+		pos := len(node.UnmergedLeaves)
+		for pos > 0 && node.UnmergedLeaves[pos-1] > leafIdx {
+			pos--
+		}
+		if pos > 0 && node.UnmergedLeaves[pos-1] == leafIdx {
+			continue
+		}
+		// A fresh slice: Clone shares backing arrays, so shifting in place could change another tree.
+		merged := make([]LeafIndex, 0, len(node.UnmergedLeaves)+1)
+		merged = append(merged, node.UnmergedLeaves[:pos]...)
+		merged = append(merged, leafIdx)
+		node.UnmergedLeaves = append(merged, node.UnmergedLeaves[pos:]...)
 	}
 }
 

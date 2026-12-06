@@ -184,6 +184,9 @@ var (
 	// ErrDuplicateLeafEncryptionKey is returned when two leaves of a ratchet tree share the same
 	// encryption_key (RFC 9420 §7.3), which leaves the joiner's own leaf ambiguous.
 	ErrDuplicateLeafEncryptionKey = errors.New("group: duplicate leaf encryption_key in ratchet tree")
+	// ErrParentNodeInvalid is returned when a non-blank parent node of a received ratchet tree has
+	// no encryption_key, or one that another node of the tree also uses (RFC 9420 §12.4.3.1).
+	ErrParentNodeInvalid = errors.New("group: parent node is invalid")
 	// ErrRequiredExtensionMissing is returned when a required extension is not supported.
 	ErrRequiredExtensionMissing = errors.New("group: required extension not supported")
 	// ErrJoinerLeafNotFound is returned when the joiner leaf is not found in the ratchet tree.
