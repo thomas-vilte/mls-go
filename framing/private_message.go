@@ -80,6 +80,10 @@ func UnmarshalPrivateMessage(data []byte) (*PrivateMessage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("framing: reading ciphertext: %w", err)
 	}
+	// A message has a single encoding: no bytes may follow its last field.
+	if r.Remaining() != 0 {
+		return nil, fmt.Errorf("%w: %d trailing bytes after PrivateMessage", ErrInvalidMessage, r.Remaining())
+	}
 
 	return &PrivateMessage{
 		GroupID:             groupID,

@@ -135,9 +135,13 @@ func UnmarshalPublicMessage(data []byte) (*PublicMessage, error) {
 		return nil, fmt.Errorf("framing: reading signature: %w", err)
 	}
 	auth := FramedContentAuthData{Signature: ciphersuite.NewSignature(sigBytes)}
-	if content.ContentType() == ContentTypeCommit && r.Remaining() > 0 {
+	// RFC 9420 §6.1: confirmation_tag is a field of every commit's FramedContentAuthData.
+	if content.ContentType() == ContentTypeCommit {
 		tag, err := r.ReadVLBytes()
-		if err == nil && len(tag) > 0 {
+		if err != nil {
+			return nil, fmt.Errorf("framing: reading confirmation_tag: %w", err)
+		}
+		if len(tag) > 0 {
 			auth.ConfirmationTag = tag
 		}
 	}
@@ -156,5 +160,9 @@ func UnmarshalPublicMessage(data []byte) (*PublicMessage, error) {
 		pm.MembershipTag = tag
 	}
 
+	// A message has a single encoding: no bytes may follow its last field.
+	if r.Remaining() != 0 {
+		return nil, fmt.Errorf("%w: %d trailing bytes after PublicMessage", ErrInvalidMessage, r.Remaining())
+	}
 	return pm, nil
 }

@@ -20,6 +20,12 @@ func RegisterRawBodyDecoders(proposalDecoder, commitDecoder rawBodyDecoder) {
 }
 
 func readFramedContentBody(r *tls.Reader, ct ContentType, hasMembershipTag, expectsTrailingAuth bool) (FramedContentBody, error) {
+	return readFramedContentBodyPadded(r, ct, hasMembershipTag, expectsTrailingAuth, false)
+}
+
+// readFramedContentBodyPadded is readFramedContentBody for a body that may be followed, after its auth
+// fields, by zero padding. Only PrivateMessageContent has padding (RFC 9420 §6.3.1).
+func readFramedContentBodyPadded(r *tls.Reader, ct ContentType, hasMembershipTag, expectsTrailingAuth, padded bool) (FramedContentBody, error) {
 	switch ct {
 	case ContentTypeApplication:
 		bodyData, err := r.ReadVLBytes()
@@ -28,13 +34,13 @@ func readFramedContentBody(r *tls.Reader, ct ContentType, hasMembershipTag, expe
 		}
 		return ApplicationData{Data: bodyData}, nil
 	case ContentTypeProposal:
-		bodyData, err := readRawBody(r, proposalBodyDecoder, ct, hasMembershipTag, expectsTrailingAuth)
+		bodyData, err := readRawBodyPadded(r, proposalBodyDecoder, ct, hasMembershipTag, expectsTrailingAuth, padded)
 		if err != nil {
 			return nil, fmt.Errorf("framing: reading proposal body: %w", err)
 		}
 		return ProposalBody{Data: bodyData}, nil
 	case ContentTypeCommit:
-		bodyData, err := readRawBody(r, commitBodyDecoder, ct, hasMembershipTag, expectsTrailingAuth)
+		bodyData, err := readRawBodyPadded(r, commitBodyDecoder, ct, hasMembershipTag, expectsTrailingAuth, padded)
 		if err != nil {
 			return nil, fmt.Errorf("framing: reading commit body: %w", err)
 		}
@@ -45,6 +51,13 @@ func readFramedContentBody(r *tls.Reader, ct ContentType, hasMembershipTag, expe
 }
 
 func readRawBody(r *tls.Reader, decoder rawBodyDecoder, ct ContentType, hasMembershipTag, expectsTrailingAuth bool) ([]byte, error) {
+	return readRawBodyPadded(r, decoder, ct, hasMembershipTag, expectsTrailingAuth, false)
+}
+
+// readRawBodyPadded is readRawBody for input that may end in zero padding after the auth fields. The padding
+// bound is the length of the all-zero suffix of the remaining bytes, computed once, so the scan below stays
+// linear. A non-zero trailing byte is never taken as padding.
+func readRawBodyPadded(r *tls.Reader, decoder rawBodyDecoder, ct ContentType, hasMembershipTag, expectsTrailingAuth, padded bool) ([]byte, error) {
 	remaining := r.BytesAfterPosition()
 	if len(remaining) == 0 {
 		return nil, fmt.Errorf("empty raw body")
@@ -56,6 +69,13 @@ func readRawBody(r *tls.Reader, decoder rawBodyDecoder, ct ContentType, hasMembe
 		return bodyData, nil
 	}
 
+	maxPadding := 0
+	if padded {
+		for maxPadding < len(remaining) && remaining[len(remaining)-1-maxPadding] == 0 {
+			maxPadding++
+		}
+	}
+
 	// With a deterministic decoder, the body ends where the decoder stops on the
 	// full remaining bytes. Truncated prefixes can fail for complex bodies (e.g.,
 	// commits with UpdatePath), and re-decoding them costs O(n^2) on
@@ -63,7 +83,7 @@ func readRawBody(r *tls.Reader, decoder rawBodyDecoder, ct ContentType, hasMembe
 	if decoder != nil {
 		consumed, err := decoder(remaining)
 		if err == nil && consumed > 0 && consumed <= len(remaining) {
-			if validAuthTail(remaining[consumed:], ct, hasMembershipTag) {
+			if validAuthTailPadded(remaining[consumed:], ct, hasMembershipTag, maxPadding) {
 				bodyData := make([]byte, consumed)
 				copy(bodyData, remaining[:consumed])
 				r.Skip(consumed)
@@ -77,7 +97,7 @@ func readRawBody(r *tls.Reader, decoder rawBodyDecoder, ct ContentType, hasMembe
 	// remaining bytes form a valid auth tail. validAuthTail does not copy its
 	// input, so this scan is linear.
 	for i := 1; i <= len(remaining); i++ {
-		if !validAuthTail(remaining[i:], ct, hasMembershipTag) {
+		if !validAuthTailPadded(remaining[i:], ct, hasMembershipTag, maxPadding) {
 			continue
 		}
 
@@ -91,6 +111,12 @@ func readRawBody(r *tls.Reader, decoder rawBodyDecoder, ct ContentType, hasMembe
 }
 
 func validAuthTail(tail []byte, ct ContentType, hasMembershipTag bool) bool {
+	return validAuthTailPadded(tail, ct, hasMembershipTag, 0)
+}
+
+// validAuthTailPadded reports whether tail is an auth tail followed by at most maxPadding bytes. The caller
+// passes the length of the all-zero suffix of tail, so the bytes that remain are zero padding (RFC 9420 §6.3.1).
+func validAuthTailPadded(tail []byte, ct ContentType, hasMembershipTag bool, maxPadding int) bool {
 	base := tls.NewReader(tail)
 	if err := skipVLBytes(base); err != nil {
 		return false
@@ -102,7 +128,7 @@ func validAuthTail(tail []byte, ct ContentType, hasMembershipTag bool) bool {
 				return false
 			}
 		}
-		return base.Remaining() == 0
+		return base.Remaining() <= maxPadding
 	}
 
 	// Commit auth tail can be either:
@@ -123,7 +149,7 @@ func validAuthTail(tail []byte, ct ContentType, hasMembershipTag bool) bool {
 				return false
 			}
 		}
-		return r.Remaining() == 0
+		return r.Remaining() <= maxPadding
 	}
 
 	tryWithoutConfirmation := func() bool {
