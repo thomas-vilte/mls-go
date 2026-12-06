@@ -135,6 +135,9 @@ var (
 	ErrSenderNotActive = errors.New("group: sender is not an active member")
 	// ErrMissingSenderSignature is returned when the sender signature key is missing.
 	ErrMissingSenderSignature = errors.New("group: missing sender signature key")
+	// ErrSenderLeafMismatch is returned when the leaf named in the SenderData of a PrivateMessage differs from the
+	// sender leaf the caller expects (RFC 9420 §6.1, §6.3.2).
+	ErrSenderLeafMismatch = errors.New("group: message sender leaf does not match the expected sender")
 	// ErrNotApplicationData is returned when a message is not application data.
 	ErrNotApplicationData = errors.New("group: message is not application data")
 	// ErrNoPendingCommit is returned when there is no pending commit to discard.

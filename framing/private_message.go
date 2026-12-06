@@ -120,7 +120,7 @@ func (sd *MLSSenderData) Marshal() []byte {
 type EncryptParams struct {
 	AuthContent      *AuthenticatedContent // If provided, ignores Content, SigKey, GroupContext, and ConfirmationTag
 	Content          FramedContent
-	SenderLeafIndex  uint32
+	SenderLeafIndex  uint32                  // Must equal the content's Sender.LeafIndex (RFC 9420 §6.3.2)
 	CipherSuite      ciphersuite.CipherSuite // For deriving ciphertext_sample and sizes
 	PaddingSize      int                     // Block size for padding (0 = no padding)
 	SenderDataSecret *ciphersuite.Secret     // Encrypts MLSSenderData
@@ -170,6 +170,12 @@ func Encrypt(p EncryptParams) (*PrivateMessage, error) {
 			return nil, fmt.Errorf("framing: signing content: %w", err)
 		}
 		ac.Auth = FramedContentAuthData{Signature: sig, ConfirmationTag: p.ConfirmationTag}
+	}
+	// RFC 9420 §6.3.2: SenderData.leaf_index is the content's Sender.leaf_index, and SenderLeafIndex also selects
+	// the ratchet, so the two must agree.
+	if ac.Content.Sender.LeafIndex != p.SenderLeafIndex {
+		return nil, fmt.Errorf("%w: SenderLeafIndex %d differs from content sender leaf %d",
+			ErrInvalidMessage, p.SenderLeafIndex, ac.Content.Sender.LeafIndex)
 	}
 
 	// Generate random ReuseGuard

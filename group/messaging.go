@@ -171,8 +171,10 @@ func (g *Group) SignProposalAsPublicMessage(
 //
 // RFC 9420 §6.3
 // It verifies the sender's signature, decrypts the content, and advances the
-// Secret Tree ratchets. The sender leaf index must be provided (typically
-// obtained from the unencrypted MLSSenderData if using PrivateMessage).
+// Secret Tree ratchets. The sender leaf index must be provided, and a message
+// whose encrypted MLSSenderData names a different leaf is refused with
+// ErrSenderLeafMismatch. ReceiveApplicationMessage takes the sender from the
+// message instead.
 func (g *Group) ReceiveMessage(
 	pm *framing.PrivateMessage,
 	senderLeafIdx LeafNodeIndex,
@@ -207,13 +209,24 @@ func (g *Group) ReceiveMessage(
 	}
 	sigPubKey := ciphersuite.NewMLSSignaturePublicKey(rawKey, g.cipherSuite.SignatureScheme())
 
+	// The ratchet, the replay record and the signed content all use the leaf in the encrypted SenderData, so
+	// that leaf must be the one whose key verifies the signature (RFC 9420 §6.1, §6.3.2). The check runs inside
+	// Decrypt, before the generation is consumed.
 	ac, err := framing.Decrypt(pm, framing.DecryptParams{
 		CipherSuite:      g.cipherSuite,
 		SenderDataSecret: g.epochSecrets.SenderDataSecret,
 		SecretTree:       g.secretTree,
-		SigPubKey:        sigPubKey,
-		GroupContext:     g.groupContext.Marshal(),
-		OwnLeafIndex:     g.ownLeafPtr(),
+		VerifySignature: func(leafIndex uint32, tbs []byte, signature *ciphersuite.Signature) error {
+			if leafIndex != uint32(senderLeafIdx) {
+				return fmt.Errorf("%w: message names leaf %d, expected %d", ErrSenderLeafMismatch, leafIndex, senderLeafIdx)
+			}
+			if err := ciphersuite.VerifyWithLabel(sigPubKey, "FramedContentTBS", tbs, signature); err != nil {
+				return framing.ErrVerificationFailed
+			}
+			return nil
+		},
+		GroupContext: g.groupContext.Marshal(),
+		OwnLeafIndex: g.ownLeafPtr(),
 	})
 	if err != nil {
 		return nil, &ErrDecryptionFailed{Reason: "message", Err: err}
