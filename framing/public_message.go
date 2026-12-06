@@ -78,6 +78,7 @@ func (pm *PublicMessage) VerifyMembershipTag(cs ciphersuite.CipherSuite, members
 }
 
 // VerifyMembershipTagWithContext verifies membership_tag using the provided GroupContext bytes.
+// For a member sender, a nil or empty membershipKey is an error.
 func (pm *PublicMessage) VerifyMembershipTagWithContext(
 	cs ciphersuite.CipherSuite,
 	membershipKey *ciphersuite.Secret,
@@ -85,6 +86,10 @@ func (pm *PublicMessage) VerifyMembershipTagWithContext(
 ) error {
 	if pm.Content.Sender.Type != SenderTypeMember {
 		return nil // Not applicable for non-member senders
+	}
+	// An HMAC with an empty key needs no secret, so a missing membership_key cannot verify a tag.
+	if membershipKey == nil || len(membershipKey.AsSlice()) == 0 {
+		return fmt.Errorf("%w: membership key not available", ErrInvalidMembershipTag)
 	}
 	ac := &AuthenticatedContent{
 		WireFormat:   WireFormatPublicMessage,

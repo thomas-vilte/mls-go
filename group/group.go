@@ -1625,18 +1625,8 @@ func (g *Group) processReceivedCommit(
 	myHpkePrivKeyBytes []byte,
 ) error {
 	// RFC §12.4.1: validate GroupID and epoch before any costly work.
-	// GroupID is public protocol metadata, not secret material.
-	if !bytes.Equal(ac.Content.GroupID, g.groupContext.GroupID.AsSlice()) {
-		return &ErrGroupIDMismatch{
-			Got:  append([]byte(nil), ac.Content.GroupID...),
-			Want: append([]byte(nil), g.groupContext.GroupID.AsSlice()...),
-		}
-	}
-	if ac.Content.Epoch != g.groupContext.Epoch.AsUint64() {
-		return &ErrEpochMismatch{
-			Got:  ac.Content.Epoch,
-			Want: g.groupContext.Epoch.AsUint64(),
-		}
+	if err := g.checkContentGroupAndEpoch(&ac.Content); err != nil {
+		return err
 	}
 
 	commitBody, ok := ac.Content.Body.(framing.CommitBody)
@@ -3083,8 +3073,31 @@ func verifyLeafSignature(tree *treesync.RatchetTree, cs ciphersuite.CipherSuite,
 	return nil
 }
 
+// checkContentGroupAndEpoch rejects content addressed to another group or to an epoch other than the current
+// one (RFC 9420 §6, §12.1). GroupID is public protocol metadata, not secret material.
+func (g *Group) checkContentGroupAndEpoch(content *framing.FramedContent) error {
+	if !bytes.Equal(content.GroupID, g.groupContext.GroupID.AsSlice()) {
+		return &ErrGroupIDMismatch{
+			Got:  append([]byte(nil), content.GroupID...),
+			Want: append([]byte(nil), g.groupContext.GroupID.AsSlice()...),
+		}
+	}
+	if content.Epoch != g.groupContext.Epoch.AsUint64() {
+		return &ErrEpochMismatch{
+			Got:  content.Epoch,
+			Want: g.groupContext.Epoch.AsUint64(),
+		}
+	}
+	return nil
+}
+
 // processProposalContent processes the content of a proposal (shared between Public and Private).
 func (g *Group) processProposalContent(ac *framing.AuthenticatedContent, sender LeafNodeIndex) error {
+	// RFC 9420 §12.1: a proposal belongs to the current epoch of this group. The signature of an external
+	// or new_member_proposal sender does not cover the GroupContext, so only this check stops a replay.
+	if err := g.checkContentGroupAndEpoch(&ac.Content); err != nil {
+		return err
+	}
 	body, ok := ac.Content.Body.(framing.ProposalBody)
 	if !ok {
 		return fmt.Errorf("invalid proposal body")
@@ -3681,6 +3694,11 @@ func (g *Group) VerifyPublicMessage(pm *framing.PublicMessage) error {
 	}
 
 	if err := framing.ValidateSenderContentType(pm.Content.Sender.Type, pm.Content.ContentType()); err != nil {
+		return err
+	}
+	// RFC 9420 §6, §12.1: the message must belong to this group and its current epoch. For external and
+	// new_member_proposal senders the signature does not bind either value (§6.1), so this is the check.
+	if err := g.checkContentGroupAndEpoch(&pm.Content); err != nil {
 		return err
 	}
 

@@ -1014,15 +1014,19 @@ func (c *Client) ProcessCommit(ctx context.Context, groupID, commitBytes []byte)
 	var ac *framing.AuthenticatedContent
 	var senderLeafIdx treesync.LeafIndex
 	if pubMsg, ok := msg.AsPublic(); ok {
-		if g.EpochSecrets() != nil && g.EpochSecrets().MembershipKey != nil {
-			if err := pubMsg.VerifyMembershipTagWithContext(
-				g.CipherSuite(),
-				g.EpochSecrets().MembershipKey,
-				g.GroupContext().Marshal(),
-			); err != nil {
-				c.log(slog.LevelWarn, "processing commit failed: membership tag", "group", groupHex(groupID), "error", err)
-				return fmt.Errorf("verifying membership tag: %w", err)
-			}
+		// A member commit without a membership_key to check it against is refused, not passed through
+		// (RFC 9420 §6.2).
+		var membershipKey *ciphersuite.Secret
+		if es := g.EpochSecrets(); es != nil {
+			membershipKey = es.MembershipKey
+		}
+		if err := pubMsg.VerifyMembershipTagWithContext(
+			g.CipherSuite(),
+			membershipKey,
+			g.GroupContext().Marshal(),
+		); err != nil {
+			c.log(slog.LevelWarn, "processing commit failed: membership tag", "group", groupHex(groupID), "error", err)
+			return fmt.Errorf("verifying membership tag: %w", err)
 		}
 		ac = &framing.AuthenticatedContent{
 			WireFormat:   framing.WireFormatPublicMessage,
