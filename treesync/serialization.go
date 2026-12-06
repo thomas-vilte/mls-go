@@ -70,6 +70,31 @@ func unmarshalPublicKey(data []byte, cs ciphersuite.CipherSuite) (*ecdh.PublicKe
 	return curve.NewPublicKey(data)
 }
 
+// checkNodeType rejects a node whose type does not match its position in the array (RFC 9420
+// §12.4.3.3, Appendix C): leaves sit at even indices and parents at odd ones. A parent-typed node
+// at a leaf position would otherwise become a Present leaf with no LeafNode.
+func checkNodeType(nodeType uint8, idx int) error {
+	if nodeType == nodeTypeLeaf && !IsLeaf(NodeIndex(idx)) {
+		return fmt.Errorf("leaf node at parent position %d", idx)
+	}
+	if nodeType == nodeTypeParent && !IsParent(NodeIndex(idx)) {
+		return fmt.Errorf("parent node at leaf position %d", idx)
+	}
+	return nil
+}
+
+// checkUnmergedLeavesOrder enforces RFC 9420 §7.1: unmerged_leaves MUST be sorted in increasing
+// order. Equal entries are rejected too. The tree hash covers the stored order, so a list that is
+// not canonical would hash differently once MarshalTree sorts it.
+func checkUnmergedLeavesOrder(leaves []LeafIndex) error {
+	for i := 1; i < len(leaves); i++ {
+		if leaves[i] <= leaves[i-1] {
+			return fmt.Errorf("unmerged_leaves not strictly increasing: %d after %d", leaves[i], leaves[i-1])
+		}
+	}
+	return nil
+}
+
 // MarshalTreeRFC serializes the RatchetTree in RFC 9420 §12.4.3.3 format.
 //
 // Format: VL(byte_count) || optional<Node>*
@@ -169,6 +194,9 @@ func UnmarshalTree(data []byte, cs ciphersuite.CipherSuite) (*RatchetTree, error
 		if err != nil {
 			return nil, fmt.Errorf("reading node type at index %d: %w", i, err)
 		}
+		if err := checkNodeType(nodeType, i); err != nil {
+			return nil, err
+		}
 
 		switch nodeType {
 		case nodeTypeEmpty:
@@ -221,6 +249,9 @@ func UnmarshalTree(data []byte, cs ciphersuite.CipherSuite) (*RatchetTree, error
 					return nil, fmt.Errorf("reading unmerged_leaves at index %d: %w", i, err)
 				}
 				unmergedLeaves = append(unmergedLeaves, LeafIndex(li))
+			}
+			if err := checkUnmergedLeavesOrder(unmergedLeaves); err != nil {
+				return nil, fmt.Errorf("reading unmerged_leaves at index %d: %w", i, err)
 			}
 
 			nodes[i] = Node{
@@ -331,6 +362,9 @@ func UnmarshalTreeFromExtension(data []byte, cs ciphersuite.CipherSuite) (*Ratch
 		if err != nil {
 			return nil, fmt.Errorf("reading node type: %w", err)
 		}
+		if err := checkNodeType(nodeType, len(nodes)); err != nil {
+			return nil, err
+		}
 
 		switch nodeType {
 		case nodeTypeLeaf:
@@ -354,12 +388,11 @@ func UnmarshalTreeFromExtension(data []byte, cs ciphersuite.CipherSuite) (*Ratch
 				return nil, fmt.Errorf("reading unmerged leaves: %w", err)
 			}
 
-			var encKey *ecdh.PublicKey
-			if len(encKeyBytes) > 0 {
-				encKey, err = unmarshalPublicKey(encKeyBytes, cs)
-				if err != nil {
-					return nil, fmt.Errorf("parsing parent encryption key: %w", err)
-				}
+			// A ParentNode carries an HPKEPublicKey (RFC 9420 §7.1). A non-blank parent with no key would
+			// hash like a blank one but count as non-blank in resolutions.
+			encKey, err := unmarshalPublicKey(encKeyBytes, cs)
+			if err != nil {
+				return nil, fmt.Errorf("parsing parent encryption key: %w", err)
 			}
 
 			unmergedReader := tls.NewReader(unmergedData)
@@ -370,6 +403,9 @@ func UnmarshalTreeFromExtension(data []byte, cs ciphersuite.CipherSuite) (*Ratch
 					return nil, fmt.Errorf("reading unmerged leaf index: %w", err)
 				}
 				unmerged = append(unmerged, LeafIndex(leafIndex))
+			}
+			if err := checkUnmergedLeavesOrder(unmerged); err != nil {
+				return nil, fmt.Errorf("reading unmerged leaves: %w", err)
 			}
 
 			nodes = append(nodes, Node{
@@ -394,6 +430,12 @@ func UnmarshalTreeFromExtension(data []byte, cs ciphersuite.CipherSuite) (*Ratch
 		return nil, fmt.Errorf("ratchet_tree extension: last node must be non-blank")
 	}
 
+	// RFC 9420 §12.4.3.3: the receiver extends the list to the right with blank nodes. A list of even
+	// length ends at a parent, so one blank leaf completes it to 2*numLeaves-1 nodes; callers expand
+	// the rest with ExpandToPowerOf2.
+	if len(nodes)%2 == 0 {
+		nodes = append(nodes, Node{State: NodeStateEmpty})
+	}
 	numLeaves := uint32((len(nodes) + 1) / 2)
 	return &RatchetTree{
 		Nodes:     nodes,
