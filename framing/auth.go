@@ -185,7 +185,7 @@ func marshalPrivateMessageContent(body FramedContentBody, auth FramedContentAuth
 func unmarshalPrivateMessageContent(data []byte, ct ContentType) (*PrivateMessageContent, error) {
 	r := tls.NewReader(data)
 
-	body, err := readFramedContentBody(r, ct, false, true)
+	body, err := readFramedContentBodyPadded(r, ct, false, true, true)
 	if err != nil {
 		return nil, err
 	}
