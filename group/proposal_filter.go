@@ -404,6 +404,7 @@ func (pf *ProposalFilter) checkDuplicates(proposals []FilteredProposal) error {
 	addsByKeyPackage := make(map[string]bool)
 	// Track PSK IDs (RFC §12.2: must not repeat)
 	pskIDs := make(map[string]bool)
+	gceCount := 0
 
 	for _, fp := range proposals {
 		switch fp.Proposal.Type {
@@ -411,6 +412,10 @@ func (pf *ProposalFilter) checkDuplicates(proposals []FilteredProposal) error {
 			if updatesBySender[fp.Sender] {
 				return fmt.Errorf("duplicate update from sender %d: %w",
 					fp.Sender, ErrInvalidProposal)
+			}
+			// RFC 9420 §12.2: an Update and a Remove may not apply to the same leaf.
+			if removesByIndex[fp.Sender] {
+				return fmt.Errorf("update and remove for the same leaf %d: %w", fp.Sender, ErrInvalidProposal)
 			}
 			updatesBySender[fp.Sender] = true
 
@@ -420,7 +425,18 @@ func (pf *ProposalFilter) checkDuplicates(proposals []FilteredProposal) error {
 					return fmt.Errorf("duplicate remove for index %d: %w",
 						fp.Proposal.Remove.Removed, ErrInvalidProposal)
 				}
+				if updatesBySender[fp.Proposal.Remove.Removed] {
+					return fmt.Errorf("update and remove for the same leaf %d: %w",
+						fp.Proposal.Remove.Removed, ErrInvalidProposal)
+				}
 				removesByIndex[fp.Proposal.Remove.Removed] = true
+			}
+
+		case ProposalTypeGroupContextExtensions:
+			// RFC 9420 §12.2: a list with more than one GroupContextExtensions proposal is invalid.
+			gceCount++
+			if gceCount > 1 {
+				return fmt.Errorf("multiple GroupContextExtensions proposals: %w", ErrInvalidProposal)
 			}
 
 		case ProposalTypeAdd:
@@ -741,11 +757,35 @@ func hashKeyPackage(kp *keypackages.KeyPackage) string {
 func (g *Group) FilterProposalsForCommit(
 	capabilities *keypackages.Capabilities,
 ) ([]FilteredProposal, error) {
+	// RFC 9420 §12.2: an Update and a Remove of the same leaf, or two GroupContextExtensions
+	// proposals, make the list invalid. The committer SHOULD prefer the Remove, so the Update of a
+	// removed leaf is left out, and of several GroupContextExtensions proposals only the most recent
+	// one is kept.
+	removed := make(map[LeafNodeIndex]bool)
+	lastGCE := -1
+	for i, sp := range g.proposals.Proposals {
+		if sp.Proposal == nil || isRemoveOfCommitterByOther(sp, g.ownLeafIndex) {
+			continue
+		}
+		switch {
+		case sp.Proposal.Type == ProposalTypeRemove && sp.Proposal.Remove != nil:
+			removed[sp.Proposal.Remove.Removed] = true
+		case sp.Proposal.Type == ProposalTypeGroupContextExtensions:
+			lastGCE = i
+		}
+	}
+
 	var firstReInit FilteredProposal
 	seenPSKs := make(map[string]bool)
 	filtered := make([]FilteredProposal, 0, len(g.proposals.Proposals))
-	for _, sp := range g.proposals.Proposals {
+	for i, sp := range g.proposals.Proposals {
 		if isRemoveOfCommitterByOther(sp, g.ownLeafIndex) {
+			continue
+		}
+		if sp.Proposal != nil && sp.Proposal.Type == ProposalTypeUpdate && removed[sp.Sender] {
+			continue
+		}
+		if sp.Proposal != nil && sp.Proposal.Type == ProposalTypeGroupContextExtensions && i != lastGCE {
 			continue
 		}
 		fp := FilteredProposal{

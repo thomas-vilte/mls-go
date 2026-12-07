@@ -196,13 +196,21 @@ func TestProposalFilter_CheckDuplicates(t *testing.T) {
 			wantError: true,
 		},
 		{
+			// RFC 9420 §12.2: an Update and a Remove may not apply to the same leaf.
+			name: "update and remove for same leaf",
+			proposals: []FilteredProposal{
+				{Proposal: NewUpdateProposal(kp.LeafNode), Sender: 1},
+				{Proposal: NewRemoveProposal(1), Sender: 0},
+			},
+			wantError: true,
+		},
+		{
 			// RFC 9420 §7.3: the keys of an Update are unique among the members, so the two senders update
 			// to different LeafNodes.
 			name: "no duplicates - valid",
 			proposals: []FilteredProposal{
 				{Proposal: NewUpdateProposal(kp.LeafNode), Sender: 1},
 				{Proposal: NewUpdateProposal(secondUpdater.LeafNode), Sender: 2},
-				{Proposal: NewRemoveProposal(1), Sender: 0},
 			},
 			wantError: false,
 		},
@@ -418,6 +426,20 @@ func TestProposalFilter_FilterAndValidateProposals(t *testing.T) {
 		t.Fatalf("Generate KeyPackage (third) failed: %v", err)
 	}
 
+	// A member at leaf 2 to remove: RFC 9420 §12.2 does not allow the Update and the Remove of one leaf.
+	fourthCred, _, err := credentials.GenerateCredentialWithKey([]byte("fourth"))
+	if err != nil {
+		t.Fatalf("GenerateCredentialWithKey (fourth) failed: %v", err)
+	}
+	fourthKp, _, err := keypackages.Generate(fourthCred, keypackages.MLS128DHKEMP256)
+	if err != nil {
+		t.Fatalf("Generate KeyPackage (fourth) failed: %v", err)
+	}
+	if err := group.applyAddProposal(&AddProposal{KeyPackage: fourthKp}); err != nil {
+		t.Fatalf("applyAddProposal (fourth) failed: %v", err)
+	}
+	group.members[2] = &Member{LeafIndex: 2, Active: true}
+
 	pf := NewProposalFilter(
 		group.groupContext,
 		group.ownLeafIndex,
@@ -426,10 +448,10 @@ func TestProposalFilter_FilterAndValidateProposals(t *testing.T) {
 		group.ratchetTree,
 	)
 
-	// Valid proposals: Add with new key package (unique keys), Remove + Update from existing member.
+	// Valid proposals: Add with new key package (unique keys), Remove of one member, Update from another.
 	proposals := []FilteredProposal{
 		{Proposal: NewAddProposal(thirdKp), Sender: 0},
-		{Proposal: NewRemoveProposal(1), Sender: 0},
+		{Proposal: NewRemoveProposal(2), Sender: 0},
 		{Proposal: createValidUpdateProposal(t, group, 1), Sender: 1},
 	}
 	_ = kp
