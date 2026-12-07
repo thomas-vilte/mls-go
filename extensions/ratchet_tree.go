@@ -4,7 +4,7 @@ package extensions
 import (
 	"fmt"
 
-	"github.com/thomas-vilte/mls-go/internal/tls"
+	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/treesync"
 )
 
@@ -17,14 +17,12 @@ import (
 //
 // ```text
 //
-//	struct {
-//	    opaque ratchet_tree<V>;
-//	        // Vector of nodes:
-//	        // - present: uint8 (0 = empty, 1 = present)
-//	        // - if present:
-//	        //   - node_type: uint8 (1 = leaf, 2 = parent)
-//	        //   - type-specific data
-//	} RatchetTreeExtension;
+//	optional<Node> ratchet_tree<V>;
+//	    // Vector of nodes, in array order of the tree:
+//	    // - present: uint8 (0 = blank, 1 = present)
+//	    // - if present:
+//	    //   - node_type: uint8 (1 = leaf, 2 = parent)
+//	    //   - LeafNode or ParentNode
 //
 // ```
 //
@@ -78,177 +76,97 @@ func NewRatchetTreeExtension(tree *treesync.RatchetTree) *RatchetTreeExtension {
 	}
 }
 
-// Marshal serializes the RatchetTreeExtension to TLS format.
-//
-// Tree is encoded as a vector of nodes per RFC 9420 §7.
+// Marshal serializes the RatchetTreeExtension in the RFC 9420 §12.4.3.3 format, the same bytes as
+// treesync.RatchetTree.MarshalTreeRFC:
 //
 // ```text
 // ┌─────────────────────────────────────────────────────────────┐
 // │         RatchetTreeExtension Encoding                       │
 // ├─────────────────────────────────────────────────────────────┤
-// │  ratchet_tree<V>                                            │
+// │  optional<Node> ratchet_tree<V>                             │
 // │    └─ Node[]                                                │
-// │       ├─ present: uint8 (0 = empty, 1 = present)            │
+// │       ├─ present: uint8 (0 = blank, 1 = present)            │
 // │       └─ if present:                                        │
 // │           ├─ node_type: uint8 (1 = leaf, 2 = parent)        │
-// │           ├─ LeafNode or ParentNode data                    │
+// │           ├─ LeafNode or ParentNode                         │
 // └─────────────────────────────────────────────────────────────┘
 // ```
+//
+// A nil tree, or a tree with no nodes, encodes as no bytes. This codec used to write its own layout
+// (a leaf index and a presence byte per leaf, no outer vector), which no other implementation reads,
+// and its decoder dropped leaf contents and parent keys.
 func (r *RatchetTreeExtension) Marshal() []byte {
-	if r.Tree == nil {
+	if r.Tree == nil || len(r.Tree.Nodes) == 0 {
 		return []byte{}
 	}
-
-	buf := tls.NewWriter()
-
-	for i := range r.Tree.Nodes {
-		node := &r.Tree.Nodes[i]
-		if node.State == treesync.NodeStateEmpty {
-			buf.WriteUint8(0)
-		} else {
-			buf.WriteUint8(1)
-
-			if i%2 == 0 {
-				// Leaf node
-				buf.WriteUint8(1)
-				buf.WriteUint32(uint32(i / 2))
-				if node.LeafData != nil {
-					buf.WriteUint8(1)
-					buf.WriteRaw(node.LeafData.Marshal())
-				} else {
-					buf.WriteUint8(0)
-				}
-			} else {
-				// Parent node
-				buf.WriteUint8(2)
-
-				if node.EncryptionKey != nil {
-					buf.WriteVLBytes(node.EncryptionKey.Bytes())
-					buf.WriteVLBytes(node.ParentHash)
-
-					unmergedBuf := tls.NewWriter()
-					for _, leaf := range node.UnmergedLeaves {
-						unmergedBuf.WriteUint32(uint32(leaf))
-					}
-					buf.WriteVLBytes(unmergedBuf.Bytes())
-				}
-			}
-		}
-	}
-
-	return buf.Bytes()
+	return r.Tree.MarshalTreeRFC()
 }
 
-// UnmarshalRatchetTreeExtension parses a RatchetTreeExtension from TLS.
+// UnmarshalRatchetTreeExtensionWithCipherSuite parses a ratchet_tree extension in the RFC 9420
+// §12.4.3.3 format with treesync.UnmarshalTreeFromExtension, which validates the node layout and the
+// parent keys of cs. The tree is extended to the right with blank nodes to a power-of-two number of
+// leaves, as §12.4.3.3 asks of the receiver. Empty data gives an extension with a nil Tree.
+func UnmarshalRatchetTreeExtensionWithCipherSuite(data []byte, cs ciphersuite.CipherSuite) (*RatchetTreeExtension, error) {
+	if len(data) == 0 {
+		return &RatchetTreeExtension{Tree: nil}, nil
+	}
+	tree, err := treesync.UnmarshalTreeFromExtension(data, cs)
+	if err != nil {
+		return nil, fmt.Errorf("parsing ratchet_tree: %w", err)
+	}
+	return &RatchetTreeExtension{Tree: tree.ExpandToPowerOf2()}, nil
+}
+
+// ratchetTreeInferSuites are the cipher suites tried, in order, by UnmarshalRatchetTreeExtension.
+// Their HPKE public keys have different lengths (32, 65 and 133 bytes), so at most one of them
+// parses the keys of a tree. MLS128DHKEMX25519ChaCha20 uses the same keys and hash as
+// MLS128DHKEMX25519, so its trees decode the same.
+var ratchetTreeInferSuites = []ciphersuite.CipherSuite{
+	ciphersuite.MLS128DHKEMX25519,
+	ciphersuite.MLS128DHKEMP256,
+	ciphersuite.MLS256DHKEMP521AES256GCM,
+}
+
+// UnmarshalRatchetTreeExtension parses a ratchet_tree extension in the RFC 9420 §12.4.3.3 format.
 //
-// Decodes the ratchet_tree vector per RFC 9420 §7.
+// Deprecated: the keys and the tree hash of a ratchet tree depend on the group's cipher suite. Use
+// UnmarshalRatchetTreeExtensionWithCipherSuite. This function infers the suite from the length of
+// the parent and leaf encryption keys, and refuses a tree whose keys fit none of the supported
+// suites.
 func UnmarshalRatchetTreeExtension(data []byte) (*RatchetTreeExtension, error) {
 	if len(data) == 0 {
 		return &RatchetTreeExtension{Tree: nil}, nil
 	}
-
-	buf := tls.NewReader(data)
-	nodes := make([]treesync.Node, 0)
-
-	for buf.Remaining() > 0 {
-		present, err := buf.ReadUint8()
-		if err != nil {
-			break
+	var firstErr error
+	for _, cs := range ratchetTreeInferSuites {
+		ext, err := UnmarshalRatchetTreeExtensionWithCipherSuite(data, cs)
+		if err == nil {
+			err = checkLeafKeysOfSuite(ext.Tree, cs)
 		}
+		if err == nil {
+			return ext, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return nil, firstErr
+}
 
-		if present == 0 {
-			nodes = append(nodes, treesync.Node{State: treesync.NodeStateEmpty})
+// checkLeafKeysOfSuite returns an error if a leaf encryption_key of tree is not a public key of the
+// curve of cs. A tree without parent keys parses with any suite, so its leaf keys are what tells
+// a P-521 tree, hashed with SHA-512, from an X25519 or P-256 one.
+func checkLeafKeysOfSuite(tree *treesync.RatchetTree, cs ciphersuite.CipherSuite) error {
+	for i := range tree.Nodes {
+		leaf := tree.Nodes[i].LeafData
+		if leaf == nil {
 			continue
 		}
-
-		nodeType, err := buf.ReadUint8()
-		if err != nil {
-			return nil, fmt.Errorf("reading node_type: %w", err)
-		}
-
-		var node treesync.Node
-		switch nodeType {
-		case 1: // Leaf node
-			_, err := buf.ReadUint32()
-			if err != nil {
-				return nil, fmt.Errorf("reading leaf_index: %w", err)
-			}
-
-			leafPresent, err := buf.ReadUint8()
-			if err != nil {
-				return nil, fmt.Errorf("reading leaf_node presence: %w", err)
-			}
-
-			if leafPresent == 1 {
-				_, err := buf.ReadVLBytes()
-				if err != nil {
-					return nil, fmt.Errorf("reading leaf_node: %w", err)
-				}
-				node = treesync.Node{
-					State:    treesync.NodeStatePresent,
-					LeafData: &treesync.LeafNodeData{},
-				}
-			} else {
-				node = treesync.Node{State: treesync.NodeStatePresent}
-			}
-
-		case 2: // Parent node
-			_, err := buf.ReadVLBytes()
-			if err != nil {
-				return nil, fmt.Errorf("reading encryption_key: %w", err)
-			}
-
-			parentHash, err := buf.ReadVLBytes()
-			if err != nil {
-				return nil, fmt.Errorf("reading parent_hash: %w", err)
-			}
-
-			unmergedLeavesBytes, err := buf.ReadVLBytes()
-			if err != nil {
-				return nil, fmt.Errorf("reading unmerged_leaves: %w", err)
-			}
-
-			unmergedBuf := tls.NewReader(unmergedLeavesBytes)
-			unmergedLeaves := make([]treesync.LeafIndex, 0)
-			for unmergedBuf.Remaining() > 0 {
-				leafIndex, err := unmergedBuf.ReadUint32()
-				if err != nil {
-					break
-				}
-				unmergedLeaves = append(unmergedLeaves, treesync.LeafIndex(leafIndex))
-			}
-
-			node = treesync.Node{
-				State:          treesync.NodeStatePresent,
-				ParentHash:     parentHash,
-				UnmergedLeaves: unmergedLeaves,
-			}
-
-		default:
-			return nil, fmt.Errorf("unknown node_type: %d", nodeType)
-		}
-
-		nodes = append(nodes, node)
-	}
-
-	// Calculate number of leaves
-	numLeaves := uint32(0)
-	for i := range nodes {
-		if i >= len(nodes)/2 && nodes[i].State != treesync.NodeStateEmpty {
-			numLeaves++
+		if _, err := cs.Curve().NewPublicKey(leaf.EncryptionKey); err != nil {
+			return fmt.Errorf("parsing ratchet_tree: encryption_key of node %d: %w", i, err)
 		}
 	}
-
-	tree := &treesync.RatchetTree{
-		Nodes:     nodes,
-		NumLeaves: numLeaves,
-	}
-
-	if err := tree.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid tree structure: %w", err)
-	}
-
-	return &RatchetTreeExtension{Tree: tree}, nil
+	return nil
 }
 
 // Validate validates the RatchetTreeExtension.
@@ -319,10 +237,22 @@ func (r *RatchetTreeExtension) ToExtension() (*Extension, error) {
 }
 
 // FromExtension creates a RatchetTreeExtension from a generic Extension.
+//
+// Deprecated: use FromExtensionWithCipherSuite; see UnmarshalRatchetTreeExtension.
 func FromExtension(ext *Extension) (*RatchetTreeExtension, error) {
 	if ext.Type != ExtensionTypeRatchetTree {
 		return nil, fmt.Errorf("wrong extension type: %d", ext.Type)
 	}
 
 	return UnmarshalRatchetTreeExtension(ext.Data)
+}
+
+// FromExtensionWithCipherSuite creates a RatchetTreeExtension from a generic Extension, parsing the
+// tree with the group's cipher suite (see UnmarshalRatchetTreeExtensionWithCipherSuite).
+func FromExtensionWithCipherSuite(ext *Extension, cs ciphersuite.CipherSuite) (*RatchetTreeExtension, error) {
+	if ext.Type != ExtensionTypeRatchetTree {
+		return nil, fmt.Errorf("wrong extension type: %d", ext.Type)
+	}
+
+	return UnmarshalRatchetTreeExtensionWithCipherSuite(ext.Data, cs)
 }
