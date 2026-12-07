@@ -635,50 +635,42 @@ func (t *RatchetTree) TreeHashMinimal() []byte {
 
 // HashNode computes node hash.
 func (t *RatchetTree) HashNode(idx NodeIndex) []byte {
+	return t.hashNodeWith(idx, nil)
+}
+
+// hashNodeWith computes the tree hash of the subtree rooted at idx (RFC 9420 §7.8) as it would be
+// in a copy of t where every leaf in excluded is blank and removed from all unmerged_leaves lists.
+// The copy is never built: excluded leaves and entries are skipped while hashing.
+func (t *RatchetTree) hashNodeWith(idx NodeIndex, excluded map[LeafIndex]bool) []byte {
 	if int(idx) >= len(t.Nodes) {
 		return nil
 	}
-
-	node := &t.Nodes[idx]
-
-	if node.State == NodeStateEmpty {
-		if IsLeaf(idx) {
-			return ComputeLeafNodeHash(LeafIndex(uint32(idx)/2), nil, t.hashFunc())
-		}
-		return t.hashParent(idx)
-	}
-
 	if IsLeaf(idx) {
-		return t.hashLeaf(idx)
+		leafIdx := LeafIndex(uint32(idx) / 2)
+		node := &t.Nodes[idx]
+		if node.State == NodeStateEmpty || excluded[leafIdx] {
+			return ComputeLeafNodeHash(leafIdx, nil, t.hashFunc())
+		}
+		return ComputeLeafNodeHash(leafIdx, node.LeafData, t.hashFunc())
 	}
-
-	return t.hashParent(idx)
+	return t.hashParentWith(idx, excluded)
 }
 
-// hashLeaf computes leaf hash.
-func (t *RatchetTree) hashLeaf(idx NodeIndex) []byte {
-	node := &t.Nodes[idx]
-	return ComputeLeafNodeHash(LeafIndex(uint32(idx)/2), node.LeafData, t.hashFunc())
-}
-
-// hashParent computes parent hash.
-func (t *RatchetTree) hashParent(idx NodeIndex) []byte {
+// hashParentWith computes the hash of the parent node idx (RFC 9420 §7.8, ParentNodeHashInput);
+// see hashNodeWith for excluded.
+func (t *RatchetTree) hashParentWith(idx NodeIndex, excluded map[LeafIndex]bool) []byte {
 	node := &t.Nodes[idx]
 
-	// Left and right hashes
 	left, _ := t.LeftChild(idx)
-	leftHash := t.HashNode(left)
+	leftHash := t.hashNodeWith(left, excluded)
 
 	right, _ := t.RightChild(idx)
-	rightHash := t.HashNode(right)
-
-	// RFC §7.8 ParentNodeHashInput uses original_sibling_tree_hash
-	// but the tree hash calculation itself is recursive.
+	rightHash := t.hashNodeWith(right, excluded)
 
 	w := tls.NewWriter()
 	w.WriteUint8(nodeTypeParent)
 
-	// optional<ParentNode> — byte de presencia seguido directo de los campos (RFC §7.8)
+	// optional<ParentNode>: a presence byte followed directly by the fields (RFC §7.8)
 	if node.State == NodeStateBlank || node.EncryptionKey == nil {
 		w.WriteUint8(0)
 	} else {
@@ -687,6 +679,9 @@ func (t *RatchetTree) hashParent(idx NodeIndex) []byte {
 		w.WriteVLBytes(node.ParentHash)
 		unmergedBuf := tls.NewWriter()
 		for _, leaf := range node.UnmergedLeaves {
+			if excluded[leaf] {
+				continue
+			}
 			unmergedBuf.WriteUint32(uint32(leaf))
 		}
 		w.WriteVLBytes(unmergedBuf.Bytes())
@@ -868,32 +863,20 @@ func (t *RatchetTree) VerifyParentHashes(leafIdx LeafIndex) error {
 // P.unmerged_leaves and must be excluded, otherwise the recomputed hash
 // diverges from the stored parent_hash for perfectly valid trees ("Observe
 // that original_sibling_tree_hash does not change between updates of P").
+//
+// The modified tree is not built: hashNodeWith skips the excluded leaves while it walks S. Cloning
+// the whole tree for every leaf and link made VerifyAllParentHashes cost O(P*N) for P present leaves
+// and N nodes.
 func (t *RatchetTree) originalSiblingTreeHash(siblingIdx NodeIndex, unmerged []LeafIndex) []byte {
 	if len(unmerged) == 0 {
-		return t.HashNode(siblingIdx)
+		return t.hashNodeWith(siblingIdx, nil)
 	}
-
 	excluded := make(map[LeafIndex]bool, len(unmerged))
-	mod := t.Clone()
 	for _, leaf := range unmerged {
 		excluded[leaf] = true
-		mod.BlankNode(LeafIndexToNodeIndex(leaf))
 	}
-	for i := range mod.Nodes {
-		current := mod.Nodes[i].UnmergedLeaves
-		if len(current) == 0 {
-			continue
-		}
-		// Allocate a fresh slice: Clone shares slice backing arrays.
-		filtered := make([]LeafIndex, 0, len(current))
-		for _, leaf := range current {
-			if !excluded[leaf] {
-				filtered = append(filtered, leaf)
-			}
-		}
-		mod.Nodes[i].UnmergedLeaves = filtered
-	}
-	return mod.HashNode(siblingIdx)
+
+	return t.hashNodeWith(siblingIdx, excluded)
 }
 
 // VerifyAllParentHashes verifies that every non-blank parent node in the tree
@@ -922,6 +905,10 @@ func (t *RatchetTree) originalSiblingTreeHash(siblingIdx NodeIndex, unmerged []L
 // by other leaves' chains.
 func (t *RatchetTree) VerifyAllParentHashes() error {
 	covered := make([]bool, len(t.Nodes))
+	// The original_sibling_tree_hash of a sibling S depends only on S and on the unmerged_leaves of
+	// its parent, so it is computed once per S and not once per leaf whose chain reaches it. Each
+	// node is the sibling of one node, so the subtrees hashed add up to O(N log N) work.
+	siblingHashes := make(map[NodeIndex][]byte)
 
 	for leafIdx := LeafIndex(0); leafIdx < LeafIndex(t.NumLeaves); leafIdx++ {
 		leafNodeIdx := LeafIndexToNodeIndex(leafIdx)
@@ -949,7 +936,11 @@ func (t *RatchetTree) VerifyAllParentHashes() error {
 			}
 			// S is the immediate child of P on the copath side of this leaf.
 			siblingIdx := t.GetSibling(path[j-1])
-			siblingHash := t.originalSiblingTreeHash(siblingIdx, parent.UnmergedLeaves)
+			siblingHash, ok := siblingHashes[siblingIdx]
+			if !ok {
+				siblingHash = t.originalSiblingTreeHash(siblingIdx, parent.UnmergedLeaves)
+				siblingHashes[siblingIdx] = siblingHash
+			}
 			expected := ComputeParentHash(parentKey, parent.ParentHash, siblingHash, t.hashFunc())
 
 			var actual []byte
