@@ -459,7 +459,21 @@ func (pf *ProposalFilter) checkDuplicates(proposals []FilteredProposal) error {
 // RFC 9420 §7.3 also makes the keys of an Update LeafNode unique among the members, so the keys of
 // the Updates in the list may not repeat each other or the keys of an Add. Their keys are
 // compared with the tree by validateUpdateLeafKeys.
+//
+// The Adds are compared with the members after the Commit (RFC 9420 §12.2): a leaf that a Remove in
+// the list removes no longer holds its keys, so a client may be removed and added again with a new
+// KeyPackage under the same signature key. A leaf that an Update in the list replaces holds
+// the keys of that Update, which are collected from the Update itself.
 func (pf *ProposalFilter) checkAddKeyUniqueness(proposals []FilteredProposal) error {
+	replaced := make(map[treesync.LeafIndex]bool)
+	for _, fp := range proposals {
+		switch {
+		case fp.Proposal.Type == ProposalTypeRemove && fp.Proposal.Remove != nil:
+			replaced[treesync.LeafIndex(fp.Proposal.Remove.Removed)] = true
+		case fp.Proposal.Type == ProposalTypeUpdate && !fp.IsExternal:
+			replaced[treesync.LeafIndex(fp.Sender)] = true
+		}
+	}
 	// Collect existing keys from tree
 	existingEncKeys := make(map[string]bool)
 	existingSigKeys := make(map[string]bool)
@@ -469,11 +483,16 @@ func (pf *ProposalFilter) checkAddKeyUniqueness(proposals []FilteredProposal) er
 		if node.State != treesync.NodeStatePresent || node.LeafData == nil {
 			continue
 		}
+		if replaced[treesync.LeafIndex(i/2)] {
+			continue
+		}
 		if len(node.LeafData.EncryptionKey) > 0 {
 			existingEncKeys[string(node.LeafData.EncryptionKey)] = true
 		}
-		if len(node.LeafData.SignatureKeyRaw) > 0 {
-			existingSigKeys[string(node.LeafData.SignatureKeyRaw)] = true
+		// SigKeyBytes covers both forms of the key: an ECDSA leaf written by a commit may hold only the
+		// parsed SignatureKey and no SignatureKeyRaw.
+		if k := node.LeafData.SigKeyBytes(); len(k) > 0 {
+			existingSigKeys[string(k)] = true
 		}
 	}
 
