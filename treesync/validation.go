@@ -3,10 +3,24 @@ package treesync
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 )
+
+// validateEncryptionKey checks that encryption_key is an HPKE public key of the cipher suite (RFC
+// 9420 §7.2). Checking the length alone let a leaf with a key that does not parse into the tree,
+// and every later UpdatePath that encrypts to that leaf then failed.
+func validateEncryptionKey(key []byte, cs ciphersuite.CipherSuite) error {
+	if len(key) == 0 {
+		return errors.New("encryption_key is empty")
+	}
+	if _, err := unmarshalPublicKey(key, cs); err != nil {
+		return fmt.Errorf("encryption_key is not a valid HPKE public key: %w", err)
+	}
+	return nil
+}
 
 // ValidateLeafNodeSignature validates the signature on a LeafNode.
 // Uses the RFC 9420 §7.2 "LeafNodeTBS" label and the cipher suite's
@@ -70,16 +84,12 @@ func ValidateLeafNodeCapabilities(caps *LeafNodeCapabilities) error {
 		return errors.New("cipher_suites is empty")
 	}
 
-	for _, v := range caps.ProtocolVersions {
-		if v == 0 {
-			return errors.New("invalid protocol version 0")
-		}
+	if slices.Contains(caps.ProtocolVersions, 0) {
+		return errors.New("invalid protocol version 0")
 	}
 
-	for _, cs := range caps.CipherSuites {
-		if cs == 0 {
-			return errors.New("invalid cipher suite 0")
-		}
+	if slices.Contains(caps.CipherSuites, 0) {
+		return errors.New("invalid cipher suite 0")
 	}
 
 	return nil
@@ -102,8 +112,8 @@ func ValidateLeafNodeStructureWithContext(leafData *LeafNodeData, cs ciphersuite
 	if leafData == nil {
 		return errors.New("leaf node is nil")
 	}
-	if len(leafData.EncryptionKey) == 0 {
-		return errors.New("encryption_key is empty")
+	if err := validateEncryptionKey(leafData.EncryptionKey, cs); err != nil {
+		return err
 	}
 	if len(leafData.SigKeyBytes()) == 0 {
 		return errors.New("signature_key is empty")
@@ -133,8 +143,8 @@ func ValidateLeafNodeWithContext(leafData *LeafNodeData, cs ciphersuite.CipherSu
 	if leafData == nil {
 		return errors.New("leaf node is nil")
 	}
-	if len(leafData.EncryptionKey) == 0 {
-		return errors.New("encryption_key is empty")
+	if err := validateEncryptionKey(leafData.EncryptionKey, cs); err != nil {
+		return err
 	}
 	if len(leafData.SigKeyBytes()) == 0 {
 		return errors.New("signature_key is empty")
@@ -168,8 +178,8 @@ func ValidateLeafNode(leafData *LeafNodeData, cs ciphersuite.CipherSuite) error 
 		return errors.New("leaf node is nil")
 	}
 
-	if len(leafData.EncryptionKey) == 0 {
-		return errors.New("encryption_key is empty")
+	if err := validateEncryptionKey(leafData.EncryptionKey, cs); err != nil {
+		return err
 	}
 
 	// RFC §7.3: signature_key must be present. Use SigKeyBytes() to support both
@@ -212,13 +222,7 @@ func ValidateLeafNode(leafData *LeafNodeData, cs ciphersuite.CipherSuite) error 
 				return fmt.Errorf("extension entry too short (%d bytes)", len(extBytes))
 			}
 			extType := uint16(extBytes[0])<<8 | uint16(extBytes[1])
-			found := false
-			for _, capExt := range capExts {
-				if capExt == extType {
-					found = true
-					break
-				}
-			}
+			found := slices.Contains(capExts, extType)
 			if !found {
 				return fmt.Errorf("extension type 0x%04x not declared in capabilities.extensions (RFC §7.3)", extType)
 			}

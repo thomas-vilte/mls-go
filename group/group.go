@@ -3,6 +3,7 @@ package group
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"errors"
@@ -1947,6 +1948,19 @@ func (g *Group) processReceivedCommit(
 	return nil
 }
 
+// parsePathNodeKey parses the encryption_key of an UpdatePathNode as an HPKE public key of cs.
+func parsePathNodeKey(cs ciphersuite.CipherSuite, key []byte) (*ecdh.PublicKey, error) {
+	curve := cs.Curve()
+	if curve == nil {
+		return nil, fmt.Errorf("unsupported cipher suite 0x%04x", uint16(cs))
+	}
+	pubKey, err := curve.NewPublicKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("not a valid HPKE public key: %w", err)
+	}
+	return pubKey, nil
+}
+
 // commitRemovesLeaf reports whether one of the validated proposals of a commit is a Remove for leaf
 // (RFC 9420 §12.1.3). Proposals sent by reference are already resolved in proposals.
 func commitRemovesLeaf(proposals []*Proposal, leaf LeafNodeIndex) bool {
@@ -2001,6 +2015,13 @@ func (g *Group) decryptPathSecret(
 			pathKeys[string(updatePath.LeafNode.EncryptionKey)] = true
 		}
 		for m, node := range updatePath.Nodes {
+			// RFC 9420 §7.5, §12.4.2: each encryption_key is an HPKEPublicKey that replaces the key of a
+			// node of the filtered direct path. A key that does not parse is refused here, before the
+			// tree changes. Discarding the parse error left a non-blank node with no key, which hashes
+			// like a blank one, and the members below it then rejected every later commit.
+			if _, err := parsePathNodeKey(g.cipherSuite, node.EncryptionKey); err != nil {
+				return nil, fmt.Errorf("UpdatePath.Nodes[%d].EncryptionKey: %w: %w", m, err, ErrInvalidProposal)
+			}
 			key := string(node.EncryptionKey)
 			if pathKeys[key] {
 				return nil, fmt.Errorf("UpdatePath.Nodes[%d].EncryptionKey duplicates another path key: %w",
@@ -2493,7 +2514,11 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 			nodeIdx := mergeDP[level+1]
 			updateNode := stagedCommit.commit.Path.Nodes[m]
 			node := &g.ratchetTree.Nodes[nodeIdx]
-			node.EncryptionKey, _ = g.cipherSuite.Curve().NewPublicKey(updateNode.EncryptionKey)
+			pubKey, err := parsePathNodeKey(g.cipherSuite, updateNode.EncryptionKey)
+			if err != nil {
+				return fmt.Errorf("UpdatePath.Nodes[%d].EncryptionKey: %w: %w", m, err, ErrInvalidProposal)
+			}
+			node.EncryptionKey = pubKey
 			node.State = treesync.NodeStatePresent
 			node.UnmergedLeaves = nil
 		}
