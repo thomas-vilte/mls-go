@@ -84,10 +84,23 @@ func (pf *ProposalFilter) FilterAndValidateProposals(
 	proposals []FilteredProposal,
 	capabilities *keypackages.Capabilities,
 ) ([]FilteredProposal, error) {
+	// RFC 9420 §12.1.7: the extensions of a GroupContextExtensions proposal in the list are used to evaluate
+	// the other proposals of the list, and its required_capabilities must be supported by the members after
+	// the Commit, those added in it included and those removed excluded.
+	list := make([]*Proposal, len(proposals))
+	for i, fp := range proposals {
+		list[i] = fp.Proposal
+	}
+	requiredCaps, err := pf.requiredCapabilitiesAfter(list)
+	if err != nil {
+		return nil, err
+	}
+	lc := &proposalListContext{requiredCaps: requiredCaps, replaced: replacedLeaves(proposals)}
+
 	// Validate each proposal individually
 	validated := make([]FilteredProposal, 0, len(proposals))
 	for _, fp := range proposals {
-		if err := pf.validateSingleProposal(fp, capabilities); err != nil {
+		if err := pf.validateSingleProposal(fp, capabilities, lc); err != nil {
 			return nil, fmt.Errorf("validating proposal from %d: %w", fp.Sender, err)
 		}
 		validated = append(validated, fp)
@@ -144,10 +157,66 @@ func ValidateAddKeyPackage(kp *keypackages.KeyPackage, cs ciphersuite.CipherSuit
 	return nil
 }
 
-// validateSingleProposal validates an individual proposal.
+// proposalListContext holds what a proposal list changes that the check of each of its proposals needs.
+type proposalListContext struct {
+	// requiredCaps is the required_capabilities in force after the list (RFC 9420 §12.1.7).
+	requiredCaps *extensions.RequiredCapabilitiesExtension
+	// replaced holds the leaves that a Remove of the list removes or an Update of the list replaces.
+	replaced map[treesync.LeafIndex]bool
+}
+
+// replacedLeaves returns the leaves that a Remove in proposals removes or an Update in proposals
+// replaces. After the Commit these leaves no longer hold their current LeafNode.
+func replacedLeaves(proposals []FilteredProposal) map[treesync.LeafIndex]bool {
+	replaced := make(map[treesync.LeafIndex]bool)
+	for _, fp := range proposals {
+		if fp.Proposal == nil {
+			continue
+		}
+		switch {
+		case fp.Proposal.Type == ProposalTypeRemove && fp.Proposal.Remove != nil:
+			replaced[treesync.LeafIndex(fp.Proposal.Remove.Removed)] = true
+		case fp.Proposal.Type == ProposalTypeUpdate && !fp.IsExternal:
+			replaced[treesync.LeafIndex(fp.Sender)] = true
+		}
+	}
+	return replaced
+}
+
+// requiredCapabilitiesAfter returns the required_capabilities in force once proposals are applied. A
+// GroupContextExtensions proposal replaces the extensions of the group, so its required_capabilities
+// apply, or none when it carries none; without such a proposal the current ones apply (RFC 9420 §12.1.7).
+// A required_capabilities that does not parse makes the proposal invalid.
+func (pf *ProposalFilter) requiredCapabilitiesAfter(proposals []*Proposal) (*extensions.RequiredCapabilitiesExtension, error) {
+	var gce *ContextExtensionsProposal
+	for _, p := range proposals {
+		if p != nil && p.Type == ProposalTypeGroupContextExtensions && p.GroupContextExtensions != nil {
+			gce = p.GroupContextExtensions
+		}
+	}
+	if gce == nil {
+		return pf.extractRequiredCapabilities(), nil
+	}
+	for _, ext := range gce.Extensions {
+		if ext.Type != extensions.ExtensionTypeRequiredCapabilities {
+			continue
+		}
+		caps, err := extensions.UnmarshalRequiredCapabilities(ext.Data)
+		if err != nil {
+			return nil, fmt.Errorf("GroupContextExtensions has unparseable required_capabilities: %w: %w",
+				err, ErrInvalidProposal)
+		}
+		return caps, nil
+	}
+	return nil, nil
+}
+
+// validateSingleProposal validates an individual proposal. lc describes the list the proposal belongs
+// to; when it is nil, the proposal is checked against the group as it is.
 func (pf *ProposalFilter) validateSingleProposal(
 	fp FilteredProposal,
 	capabilities *keypackages.Capabilities,
+	lc *proposalListContext,
 ) error {
 	proposal := fp.Proposal
 	if err := ValidateProposal(proposal, capabilities); err != nil {
@@ -160,7 +229,10 @@ func (pf *ProposalFilter) validateSingleProposal(
 		}
 	}
 
-	requiredCaps := pf.extractRequiredCapabilities()
+	if lc == nil {
+		lc = &proposalListContext{requiredCaps: pf.extractRequiredCapabilities()}
+	}
+	requiredCaps := lc.requiredCaps
 
 	switch proposal.Type {
 	case ProposalTypeAdd:
@@ -283,7 +355,7 @@ func (pf *ProposalFilter) validateSingleProposal(
 	case ProposalTypeGroupContextExtensions:
 		// RFC §12.1.7: verify all existing members support the new required_capabilities
 		if proposal.GroupContextExtensions != nil {
-			if err := pf.validateGCEMemberCompatibility(proposal.GroupContextExtensions.Extensions); err != nil {
+			if err := pf.validateGCEMemberCompatibility(proposal.GroupContextExtensions.Extensions, lc.replaced); err != nil {
 				return err
 			}
 		}
@@ -481,15 +553,8 @@ func (pf *ProposalFilter) checkDuplicates(proposals []FilteredProposal) error {
 // KeyPackage under the same signature key. A leaf that an Update in the list replaces holds
 // the keys of that Update, which are collected from the Update itself.
 func (pf *ProposalFilter) checkAddKeyUniqueness(proposals []FilteredProposal) error {
-	replaced := make(map[treesync.LeafIndex]bool)
-	for _, fp := range proposals {
-		switch {
-		case fp.Proposal.Type == ProposalTypeRemove && fp.Proposal.Remove != nil:
-			replaced[treesync.LeafIndex(fp.Proposal.Remove.Removed)] = true
-		case fp.Proposal.Type == ProposalTypeUpdate && !fp.IsExternal:
-			replaced[treesync.LeafIndex(fp.Sender)] = true
-		}
-	}
+	replaced := replacedLeaves(proposals)
+
 	// Collect existing keys from tree
 	existingEncKeys := make(map[string]bool)
 	existingSigKeys := make(map[string]bool)
@@ -636,7 +701,7 @@ func (pf *ProposalFilter) validateExternalCommitProposals(
 			// that expose GroupInfo and use BasicCredential must restrict external removals with a
 			// credential validator or a proposal policy (see SECURITY.md).
 		case ProposalTypePreSharedKey:
-			if err := pf.validateSingleProposal(FilteredProposal{Proposal: p, Sender: pf.committer}, nil); err != nil {
+			if err := pf.validateSingleProposal(FilteredProposal{Proposal: p, Sender: pf.committer}, nil, nil); err != nil {
 				return err
 			}
 		default:
@@ -963,7 +1028,11 @@ func validateCredentialTypeSupportedInTree(tree *treesync.RatchetTree, credType 
 
 // validateGCEMemberCompatibility checks that all current tree members support any
 // required_capabilities present in the proposed new GroupContext extensions (RFC §12.1.7).
-func (pf *ProposalFilter) validateGCEMemberCompatibility(newExts []Extension) error {
+//
+// The leaves in replaced are skipped: a leaf that the list removes is no longer a member, and a leaf
+// that an Update of the list replaces is checked through that Update against the new extensions.
+// Members added by the list are checked through their Add.
+func (pf *ProposalFilter) validateGCEMemberCompatibility(newExts []Extension, replaced map[treesync.LeafIndex]bool) error {
 	var reqCaps *extensions.RequiredCapabilitiesExtension
 	for _, ext := range newExts {
 		if ext.Type == extensions.ExtensionTypeRequiredCapabilities {
@@ -982,6 +1051,9 @@ func (pf *ProposalFilter) validateGCEMemberCompatibility(newExts []Extension) er
 	}
 	for i, node := range pf.tree.Nodes {
 		if node.State != treesync.NodeStatePresent || node.LeafData == nil {
+			continue
+		}
+		if replaced[treesync.LeafIndex(i/2)] {
 			continue
 		}
 		if err := validateCapabilitiesCompatible(pf.cipherSuite, node.LeafData.Capabilities, reqCaps); err != nil {

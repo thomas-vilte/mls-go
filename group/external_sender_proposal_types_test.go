@@ -224,7 +224,7 @@ func TestFilterProposalsForCommitRefusesStoredExternalInit(t *testing.T) {
 	}
 
 	pf := NewProposalFilter(g.groupContext, g.ownLeafIndex, g.members, g.cipherSuite, g.ratchetTree)
-	err = pf.validateSingleProposal(FilteredProposal{Proposal: externalInitProposal(), Sender: g.ownLeafIndex}, nil)
+	err = pf.validateSingleProposal(FilteredProposal{Proposal: externalInitProposal(), Sender: g.ownLeafIndex}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "external init from internal sender") {
 		t.Fatalf("ExternalInit from a tree member: err=%v, want external init from internal sender", err)
 	}

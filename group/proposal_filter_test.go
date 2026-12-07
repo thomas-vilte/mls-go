@@ -133,7 +133,7 @@ func TestProposalFilter_ValidateSingleProposal(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := pf.validateSingleProposal(tt.proposal, allCapabilities)
+			err := pf.validateSingleProposal(tt.proposal, allCapabilities, nil)
 			if tt.wantError && err == nil {
 				t.Errorf("expected error but got nil")
 			}
@@ -713,7 +713,7 @@ func TestExternalSenderCannotSendUpdateProposal(t *testing.T) {
 		Sender:     0,
 		IsExternal: true,
 	}
-	err := pf.validateSingleProposal(fp, nil)
+	err := pf.validateSingleProposal(fp, nil, nil)
 	if err == nil {
 		t.Fatal("expected external update proposal to be rejected")
 	}

@@ -1904,7 +1904,13 @@ func (g *Group) processReceivedCommit(
 		// case, it must be compatible with the group (cipher suite, MLS 1.0 and required_capabilities), and
 		// its credential type must be supported by the other members of the tree after the proposals. The
 		// sender's own leaf is replaced by this LeafNode, so it is not compared.
-		if err := validateCapabilitiesCompatible(g.cipherSuite, commit.Path.LeafNode.Capabilities, pf.extractRequiredCapabilities()); err != nil {
+		// The required_capabilities are those in force after the proposals of this Commit (RFC 9420
+		// §12.1.7).
+		requiredCaps, rcErr := pf.requiredCapabilitiesAfter(proposals)
+		if rcErr != nil {
+			return fmt.Errorf("invalid update path leaf node: %w", rcErr)
+		}
+		if err := validateCapabilitiesCompatible(g.cipherSuite, commit.Path.LeafNode.Capabilities, requiredCaps); err != nil {
 			return fmt.Errorf("invalid update path leaf node: %w", err)
 		}
 		if err := validateCredentialTypeSupportedInTree(treeAfterProposals, commit.Path.LeafNode.Credential.CredentialType, &senderLeafIdx); err != nil {
