@@ -146,6 +146,7 @@ func TestProposalFilter_ValidateSingleProposal(t *testing.T) {
 
 func TestProposalFilter_CheckDuplicates(t *testing.T) {
 	group, kp := createTestGroup(t)
+	secondUpdater := newTestUser(t, "second-updater").kp
 	group.members[1] = &Member{LeafIndex: 1, Active: true}
 	group.members[2] = &Member{LeafIndex: 2, Active: true}
 	_, _ = group.ratchetTree.AddLeaf(treesync.LeafNodeData{
@@ -195,10 +196,12 @@ func TestProposalFilter_CheckDuplicates(t *testing.T) {
 			wantError: true,
 		},
 		{
+			// RFC 9420 §7.3: the keys of an Update are unique among the members, so the two senders update
+			// to different LeafNodes.
 			name: "no duplicates - valid",
 			proposals: []FilteredProposal{
 				{Proposal: NewUpdateProposal(kp.LeafNode), Sender: 1},
-				{Proposal: NewUpdateProposal(kp.LeafNode), Sender: 2},
+				{Proposal: NewUpdateProposal(secondUpdater.LeafNode), Sender: 2},
 				{Proposal: NewRemoveProposal(1), Sender: 0},
 			},
 			wantError: false,

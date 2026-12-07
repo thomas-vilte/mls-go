@@ -227,6 +227,10 @@ func (pf *ProposalFilter) validateSingleProposal(
 			); err != nil {
 				return fmt.Errorf("update leaf node signature invalid: %w", err)
 			}
+			// RFC 9420 §7.3: a new encryption_key, and keys not used by another member.
+			if err := validateUpdateLeafKeys(pf.tree, fp.Sender, ln); err != nil {
+				return err
+			}
 		}
 
 	case ProposalTypeRemove:
@@ -352,6 +356,44 @@ func validateStandalonePSKProposal(p *PreSharedKeyProposal, cs ciphersuite.Ciphe
 	return nil
 }
 
+// validateUpdateLeafKeys enforces the key rules of RFC 9420 §7.3 for the LeafNode of an Update
+// proposal from sender: its encryption_key differs from the one of the leaf it replaces, and its
+// encryption_key and signature_key are not those of another member of the tree. Without these checks
+// a member could skip the rotation of its leaf key, or copy the key of another member and leave a
+// tree that joiners reject.
+func validateUpdateLeafKeys(tree *treesync.RatchetTree, sender LeafNodeIndex, ln *keypackages.LeafNode) error {
+	if current := tree.GetLeaf(treesync.LeafIndex(sender)); current != nil && current.LeafData != nil &&
+		bytes.Equal(ln.EncryptionKey, current.LeafData.EncryptionKey) {
+		return fmt.Errorf("update proposal of leaf %d keeps its encryption_key: %w", sender, ErrInvalidProposal)
+	}
+	sigKey := updateLeafSignatureKey(ln)
+	for i := treesync.LeafIndex(0); i < treesync.LeafIndex(tree.NumLeaves); i++ {
+		if i == treesync.LeafIndex(sender) {
+			continue
+		}
+		leaf := tree.GetLeaf(i)
+		if leaf == nil || leaf.State != treesync.NodeStatePresent || leaf.LeafData == nil {
+			continue
+		}
+		if bytes.Equal(leaf.LeafData.EncryptionKey, ln.EncryptionKey) {
+			return fmt.Errorf("update proposal of leaf %d uses the encryption_key of leaf %d: %w", sender, i, ErrInvalidProposal)
+		}
+		if len(sigKey) > 0 && bytes.Equal(leaf.LeafData.SigKeyBytes(), sigKey) {
+			return fmt.Errorf("update proposal of leaf %d uses the signature_key of leaf %d: %w", sender, i, ErrInvalidProposal)
+		}
+	}
+
+	return nil
+}
+
+// updateLeafSignatureKey returns the encoded signature_key of a LeafNode.
+func updateLeafSignatureKey(ln *keypackages.LeafNode) []byte {
+	if len(ln.SignatureKeyBytes) == 0 && ln.SignatureKey != nil {
+		return treesync.MarshalSignatureKey(ln.SignatureKey)
+	}
+	return ln.SignatureKeyBytes
+}
+
 // checkDuplicates checks for duplicate proposals.
 func (pf *ProposalFilter) checkDuplicates(proposals []FilteredProposal) error {
 	// Track updates by sender
@@ -406,13 +448,17 @@ func (pf *ProposalFilter) checkDuplicates(proposals []FilteredProposal) error {
 	return pf.checkAddKeyUniqueness(proposals)
 }
 
-// checkAddKeyUniqueness verifies that keys in Add proposals are unique.
+// checkAddKeyUniqueness verifies that keys in Add and Update proposals are unique.
 //
 // RFC 9420 §12.2 validation semantics:
 //
 //   - ValSem101: Unique signature keys in Adds and vs existing tree
 //   - ValSem102: Unique init keys among Adds
 //   - ValSem103: Unique encryption keys in Adds and vs existing tree
+//
+// RFC 9420 §7.3 also makes the keys of an Update LeafNode unique among the members, so the keys of
+// the Updates in the list may not repeat each other or the keys of an Add. Their keys are
+// compared with the tree by validateUpdateLeafKeys.
 func (pf *ProposalFilter) checkAddKeyUniqueness(proposals []FilteredProposal) error {
 	// Collect existing keys from tree
 	existingEncKeys := make(map[string]bool)
@@ -434,6 +480,27 @@ func (pf *ProposalFilter) checkAddKeyUniqueness(proposals []FilteredProposal) er
 	addEncKeys := make(map[string]bool)
 	addInitKeys := make(map[string]bool)
 	addSigKeys := make(map[string]bool)
+
+	for _, fp := range proposals {
+		if fp.Proposal.Type != ProposalTypeUpdate || fp.Proposal.Update == nil || fp.Proposal.Update.LeafNode == nil {
+			continue
+		}
+		ln := fp.Proposal.Update.LeafNode
+		if k := string(ln.EncryptionKey); k != "" {
+			if addEncKeys[k] {
+				return fmt.Errorf("duplicate encryption key in Update proposals: %w", ErrInvalidProposal)
+			}
+			addEncKeys[k] = true
+		}
+		// An Update usually keeps the signature_key of its leaf, which the tree already holds, so the
+		// key is only compared with the keys of the other proposals.
+		if k := string(updateLeafSignatureKey(ln)); k != "" {
+			if addSigKeys[k] {
+				return fmt.Errorf("duplicate signature key in Update proposals: %w", ErrInvalidProposal)
+			}
+			addSigKeys[k] = true
+		}
+	}
 
 	for _, fp := range proposals {
 		if fp.Proposal.Type != ProposalTypeAdd || fp.Proposal.Add == nil {

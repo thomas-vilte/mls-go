@@ -198,16 +198,9 @@ func UnmarshalLeafNodeDataFromReader(r *tls.Reader) (*LeafNodeData, error) {
 			return nil, err
 		}
 	default:
-		// treat as key_package
-		nb, err := r.ReadUint64()
-		if err != nil {
-			return nil, err
-		}
-		na, err := r.ReadUint64()
-		if err != nil {
-			return nil, err
-		}
-		l.Lifetime = &LeafNodeLifetime{NotBefore: nb, NotAfter: na}
+		// RFC 9420 §7.2: the content that follows depends on leaf_node_source, so a value other than
+		// key_package, update or commit cannot be parsed. It used to be read as key_package.
+		return nil, fmt.Errorf("unknown leaf_node_source %d", l.LeafNodeSource)
 	}
 
 	// extensions<V>: VL-prefixed vector of Extension structs (RFC 9420 §7.2).
