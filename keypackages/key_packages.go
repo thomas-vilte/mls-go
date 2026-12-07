@@ -679,15 +679,9 @@ func unmarshalLeafNodeFromReader(buf *tls.Reader) (*LeafNode, error) {
 		}
 		leafNode.ParentHash = parentHash
 	default:
-		notBefore, err := buf.ReadUint64()
-		if err != nil {
-			return nil, fmt.Errorf("reading not_before: %w", err)
-		}
-		notAfter, err := buf.ReadUint64()
-		if err != nil {
-			return nil, fmt.Errorf("reading not_after: %w", err)
-		}
-		leafNode.Lifetime = &LeafNodeLifetime{NotBefore: notBefore, NotAfter: notAfter}
+		// RFC 9420 §7.2: the content that follows depends on leaf_node_source, so a value other than
+		// key_package, update or commit cannot be parsed. It used to be read as key_package.
+		return nil, fmt.Errorf("unknown leaf_node_source %d", leafNode.LeafNodeSource)
 	}
 
 	extBytes, err := buf.ReadVLBytes()

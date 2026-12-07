@@ -3189,6 +3189,10 @@ func (g *Group) processProposalContent(ac *framing.AuthenticatedContent, sender 
 			if err := validateCapabilitiesCompatible(g.cipherSuite, leafData.Capabilities, nil); err != nil {
 				return fmt.Errorf("invalid update proposal capabilities: %w", err)
 			}
+			// RFC 9420 §7.3: a new encryption_key, and keys not used by another member.
+			if err := validateUpdateLeafKeys(g.ratchetTree, sender, proposal.Update.LeafNode); err != nil {
+				return err
+			}
 		}
 	}
 
