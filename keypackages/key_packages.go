@@ -815,6 +815,19 @@ func (kp *KeyPackage) Validate() error {
 		return errors.New("init_key and encryption_key must be different (RFC §10.1)")
 	}
 
+	// RFC §5.1.1, §10.1: init_key and encryption_key are HPKE public keys of the cipher suite. A key
+	// that does not parse would make the Welcome or every later UpdatePath that encrypts to it fail.
+	curve := kp.CipherSuite.Curve()
+	if curve == nil {
+		return fmt.Errorf("unsupported cipher suite: %d", kp.CipherSuite)
+	}
+	if _, err := curve.NewPublicKey(kp.InitKey); err != nil {
+		return fmt.Errorf("init_key is not a valid HPKE public key: %w", err)
+	}
+	if _, err := curve.NewPublicKey(kp.LeafNode.EncryptionKey); err != nil {
+		return fmt.Errorf("encryption_key is not a valid HPKE public key: %w", err)
+	}
+
 	// RFC §10.1: "The cipher_suite of the KeyPackage MUST be supported by the
 	// capabilities of the leaf_node." Reject if not listed.
 	if kp.LeafNode.Capabilities != nil {
