@@ -93,22 +93,27 @@ type LeafNodeLifetime = Lifetime
 // Extension re-exports the canonical MLS extension type.
 type Extension = mlsext.Extension
 
-// greaseValues lists the 16 GREASE values defined in RFC 9420 §13.5 for
-// extension and proposal type spaces. A client SHOULD include one randomly
-// selected value in its capabilities to probe peers for proper unknown-type
-// tolerance.
-var greaseValues = [16]uint16{
+// greaseValues lists the 15 GREASE values defined in RFC 9420 §13.5 for
+// extension and proposal type spaces, 0x0A0A to 0xEAEA. A client SHOULD
+// include one randomly selected value in its capabilities to probe peers for
+// proper unknown-type tolerance.
+var greaseValues = [15]uint16{
 	0x0A0A, 0x1A1A, 0x2A2A, 0x3A3A,
 	0x4A4A, 0x5A5A, 0x6A6A, 0x7A7A,
 	0x8A8A, 0x9A9A, 0xAAAA, 0xBABA,
-	0xCACA, 0xDADA, 0xEAEA, 0xFAFA,
+	0xCACA, 0xDADA, 0xEAEA,
 }
 
 // randomGREASEValue returns a randomly selected GREASE value per RFC 9420 §13.5.
 func randomGREASEValue() uint16 {
 	var b [1]byte
-	_, _ = rand.Read(b[:])
-	return greaseValues[b[0]&0x0F]
+	for {
+		_, _ = rand.Read(b[:])
+		// The bytes below 255 map to each of the 15 values 17 times, so every value is equally likely.
+		if b[0] < 255 {
+			return greaseValues[int(b[0])%len(greaseValues)]
+		}
+	}
 }
 
 // DefaultCapabilities returns the default capabilities per RFC 9420 §11.1.
@@ -834,7 +839,32 @@ func (kp *KeyPackage) Validate() error {
 		return fmt.Errorf("LeafNode validation failed: %w", err)
 	}
 
+	// RFC 9420 §10: the extensions in KeyPackage.extensions MUST be included in leaf_node.capabilities.
+	// The default extension types are not listed there (RFC 9420 §7.2), so they need no entry.
+	if kp.LeafNode.Capabilities != nil {
+		for _, ext := range kp.Extensions {
+			t := uint16(ext.Type)
+			if !isDefaultExtensionType(t) && !isGREASEValue(t) && !slices.Contains(kp.LeafNode.Capabilities.Extensions, t) {
+				return fmt.Errorf("KeyPackage extension type 0x%04x not declared in leaf_node capabilities.extensions (RFC §10)",
+					uint16(ext.Type))
+			}
+		}
+	}
+
 	return nil
+}
+
+// isGREASEValue reports whether t is one of the 15 GREASE values of RFC 9420 §13.5. A receiver ignores them, so
+// an extension of a GREASE type is never rejected as undeclared: other implementations send KeyPackages with
+// GREASE extensions that their capabilities do not list.
+func isGREASEValue(t uint16) bool {
+	return t>>8 == t&0xFF && t&0x0F == 0x0A && t>>12 <= 0xE
+}
+
+// isDefaultExtensionType reports whether t is one of the extension types that RFC 9420 §7.2 treats as
+// supported by every client, so that capabilities does not list it.
+func isDefaultExtensionType(t uint16) bool {
+	return t >= 0x0001 && t <= 0x0005
 }
 
 // Validate validates a LeafNode.
@@ -855,10 +885,15 @@ func (ln *LeafNode) Validate() error {
 		return fmt.Errorf("credential validation failed: %w", err)
 	}
 
+	// RFC 9420 §7.2: the credential type used in the LeafNode MUST be included in capabilities.credentials.
+	if ln.Capabilities != nil && !slices.Contains(ln.Capabilities.Credentials, uint16(ln.Credential.CredentialType)) {
+		return fmt.Errorf("credential type %d not listed in capabilities.credentials (RFC §7.2)", ln.Credential.CredentialType)
+	}
+
 	// RFC §7.3: every extension in LeafNode.extensions MUST be declared in capabilities.extensions
 	if ln.Capabilities != nil {
 		for _, ext := range ln.Extensions {
-			if !slices.Contains(ln.Capabilities.Extensions, uint16(ext.Type)) {
+			if !isGREASEValue(uint16(ext.Type)) && !slices.Contains(ln.Capabilities.Extensions, uint16(ext.Type)) {
 				return fmt.Errorf("extension type 0x%04x not declared in capabilities.extensions (RFC §7.3)",
 					ext.Type)
 			}

@@ -258,6 +258,10 @@ func (pf *ProposalFilter) validateSingleProposal(
 					return err
 				}
 			}
+			// RFC §7.3: and the new member must support the credential types of the members.
+			if err := validateCredentialsInUseSupported(pf.tree, toTreeSyncCapabilities(ln.Capabilities), lc.replaced); err != nil {
+				return err
+			}
 			// RFC 9420 §12.2, §10.1: the KeyPackage goes through the validator shared with every
 			// other path that accepts an Add (signature, X.509 binding, capabilities, lifetime).
 			if err := ValidateAddKeyPackage(proposal.Add.KeyPackage, pf.cipherSuite); err != nil {
@@ -296,6 +300,15 @@ func (pf *ProposalFilter) validateSingleProposal(
 				if err := pf.validateCredentialTypeSupported(ln.Credential.CredentialType); err != nil {
 					return err
 				}
+			}
+			// RFC §7.3: and the updated leaf must support the credential types of the other members.
+			// lc.replaced holds the sender's own leaf.
+			skip := lc.replaced
+			if skip == nil {
+				skip = map[treesync.LeafIndex]bool{treesync.LeafIndex(fp.Sender): true}
+			}
+			if err := validateCredentialsInUseSupported(pf.tree, toTreeSyncCapabilities(ln.Capabilities), skip); err != nil {
+				return err
 			}
 			// RFC 9420 §12.2, §7.3: Verify LeafNode signature with context
 			lnTS := keyPackageLeafToTreeSync(ln)
@@ -1032,6 +1045,28 @@ func validateCredentialTypeSupportedInTree(tree *treesync.RatchetTree, credType 
 		if !found {
 			return fmt.Errorf("credential type %d not supported by member at leaf %d: %w",
 				credType, treesync.LeafIndex(i/2), ErrInvalidProposal)
+		}
+	}
+	return nil
+}
+
+// validateCredentialsInUseSupported checks that caps lists the credential type of every member of tree
+// other than the leaves in skip (RFC 9420 §7.3): a new or updated LeafNode must support the credential
+// types in use by the other members.
+func validateCredentialsInUseSupported(tree *treesync.RatchetTree, caps *treesync.LeafNodeCapabilities, skip map[treesync.LeafIndex]bool) error {
+	if caps == nil {
+		return fmt.Errorf("missing leaf capabilities: %w", ErrInvalidProposal)
+	}
+	for i, node := range tree.Nodes {
+		if node.State != treesync.NodeStatePresent || node.LeafData == nil || node.LeafData.Credential == nil ||
+			skip[treesync.LeafIndex(i/2)] {
+			continue
+		}
+		ct := uint16(node.LeafData.Credential.CredentialType)
+		found := slices.Contains(caps.Credentials, ct)
+		if !found {
+			return fmt.Errorf("leaf does not support credential type %d of member at leaf %d: %w",
+				ct, treesync.LeafIndex(i/2), ErrInvalidProposal)
 		}
 	}
 	return nil

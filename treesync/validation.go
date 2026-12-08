@@ -22,6 +22,23 @@ func validateEncryptionKey(key []byte, cs ciphersuite.CipherSuite) error {
 	return nil
 }
 
+// validateOwnCredentialListed checks that the credential type of a LeafNode is listed in its
+// capabilities.credentials, as RFC 9420 §7.2 requires. The caller has checked that the
+// credential and the capabilities are present.
+func validateOwnCredentialListed(leafData *LeafNodeData) error {
+	ct := uint16(leafData.Credential.CredentialType)
+	if slices.Contains(leafData.Capabilities.Credentials, ct) {
+		return nil
+	}
+	return fmt.Errorf("credential type %d not listed in capabilities.credentials (RFC §7.2)", ct)
+}
+
+// isGREASEValue reports whether t is one of the 15 GREASE values of RFC 9420 §13.5, 0x0A0A to 0xEAEA.
+// A receiver ignores them, so an extension of a GREASE type does not have to be listed in capabilities.
+func isGREASEValue(t uint16) bool {
+	return t>>8 == t&0xFF && t&0x0F == 0x0A && t>>12 <= 0xE
+}
+
 // ValidateLeafNodeSignature validates the signature on a LeafNode.
 // Uses the RFC 9420 §7.2 "LeafNodeTBS" label and the cipher suite's
 // signature scheme, supporting both ECDSA and Ed25519.
@@ -163,6 +180,9 @@ func ValidateLeafNodeWithContext(leafData *LeafNodeData, cs ciphersuite.CipherSu
 	if err := ValidateLeafNodeCapabilities(leafData.Capabilities); err != nil {
 		return fmt.Errorf("capabilities validation failed: %w", err)
 	}
+	if err := validateOwnCredentialListed(leafData); err != nil {
+		return err
+	}
 	if err := ValidateLeafNodeLifetime(leafData.Lifetime); err != nil {
 		return fmt.Errorf("lifetime validation failed: %w", err)
 	}
@@ -206,6 +226,10 @@ func ValidateLeafNode(leafData *LeafNodeData, cs ciphersuite.CipherSuite) error 
 		return fmt.Errorf("capabilities validation failed: %w", err)
 	}
 
+	if err := validateOwnCredentialListed(leafData); err != nil {
+		return err
+	}
+
 	if err := ValidateLeafNodeLifetime(leafData.Lifetime); err != nil {
 		return fmt.Errorf("lifetime validation failed: %w", err)
 	}
@@ -222,7 +246,8 @@ func ValidateLeafNode(leafData *LeafNodeData, cs ciphersuite.CipherSuite) error 
 				return fmt.Errorf("extension entry too short (%d bytes)", len(extBytes))
 			}
 			extType := uint16(extBytes[0])<<8 | uint16(extBytes[1])
-			found := slices.Contains(capExts, extType)
+			// GREASE values are ignored by the receiver (RFC 9420 §13.5).
+			found := isGREASEValue(extType) || slices.Contains(capExts, extType)
 			if !found {
 				return fmt.Errorf("extension type 0x%04x not declared in capabilities.extensions (RFC §7.3)", extType)
 			}

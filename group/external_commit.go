@@ -149,6 +149,11 @@ func ExternalCommit(
 
 	// Build leaf node using raw signature key bytes (works for both Ed25519 and P-256).
 	sigPubKeyRaw := sigPubKey.AsSlice()
+	// RFC 9420 §7.2: the credential type of the leaf MUST be listed in capabilities.credentials.
+	credTypes := []uint16{0x0001} // BasicCredential
+	if credential != nil && credential.CredentialType != credentials.BasicCredential {
+		credTypes = append(credTypes, uint16(credential.CredentialType))
+	}
 	ownLeafData := &treesync.LeafNodeData{
 		EncryptionKey:   leafPrivKey.PublicKey().Bytes(),
 		SignatureKeyRaw: sigPubKeyRaw,
@@ -156,7 +161,7 @@ func ExternalCommit(
 		Capabilities: &treesync.LeafNodeCapabilities{
 			ProtocolVersions: []uint16{0x0001}, // MLS 1.0
 			CipherSuites:     []uint16{uint16(cs)},
-			Credentials:      []uint16{0x0001}, // BasicCredential
+			Credentials:      credTypes,
 		},
 		Lifetime:       nil, // source=commit: Lifetime not included in TBS (RFC §7.2)
 		LeafNodeSource: 3,   // commit
