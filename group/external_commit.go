@@ -8,6 +8,7 @@ import (
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/internal/tls"
+	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
 	"github.com/thomas-vilte/mls-go/secrettree"
 	"github.com/thomas-vilte/mls-go/treesync"
@@ -39,6 +40,15 @@ func ExternalCommit(
 	}
 	if sigPrivKey == nil || sigPubKey == nil {
 		return nil, nil, fmt.Errorf("missing signature keys")
+	}
+	// RFC 9420 §11.1, §12.4.3.2: the joiner uses the version and the cipher suite of the group. A cs
+	// that differs from the GroupInfo one would produce a commit that no member can process.
+	if groupInfo.GroupContext.Version != keypackages.MLS10 {
+		return nil, nil, fmt.Errorf("%w: group info version 0x%04x", ErrUnsupportedProtocolVersion, uint16(groupInfo.GroupContext.Version))
+	}
+	if cs != groupInfo.GroupContext.CipherSuite {
+		return nil, nil, fmt.Errorf("cipher suite 0x%04x does not match the group info cipher suite 0x%04x",
+			uint16(cs), uint16(groupInfo.GroupContext.CipherSuite))
 	}
 
 	// Obtain external_pub from GroupInfo extensions (RFC 9420 §11.2.4, type=0x0004).

@@ -170,6 +170,9 @@ var (
 	// that is not implemented (RFC 9420 §5.1). It is the ciphersuite package sentinel, so
 	// errors.Is matches it for every parser that rejects a suite.
 	ErrUnsupportedCipherSuite = ciphersuite.ErrUnsupportedSuite
+	// ErrUnsupportedProtocolVersion is returned when a GroupInfo or a ReInit names a protocol version
+	// other than mls10, the only version this library implements (RFC 9420 §8.1, §11.1).
+	ErrUnsupportedProtocolVersion = errors.New("group: unsupported protocol version")
 	// ErrWelcomeCipherSuiteMismatch is returned when the cipher suite of a Welcome differs from the
 	// one of the KeyPackage used to join, or from the one of the GroupInfo it carries (RFC 9420 §12.4.3.1).
 	ErrWelcomeCipherSuiteMismatch = errors.New("group: welcome cipher suite does not match key package or group info")

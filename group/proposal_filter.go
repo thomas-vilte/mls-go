@@ -137,6 +137,13 @@ func ValidateAddKeyPackage(kp *keypackages.KeyPackage, cs ciphersuite.CipherSuit
 	if kp == nil {
 		return ErrNilKeyPackage
 	}
+	// RFC 9420 §10.1: the cipher suite of the KeyPackage must match the one of the group. Its
+	// protocol version must be mls10, which is the only version a group of this library uses and
+	// which kp.Validate checks. A KeyPackage of another suite would add a member whose Welcome
+	// cannot be opened.
+	if kp.CipherSuite != cs {
+		return fmt.Errorf("%w: key package cipher_suite %d does not match group cipher_suite %d", ErrInvalidProposal, kp.CipherSuite, cs)
+	}
 	if err := kp.Validate(); err != nil {
 		return fmt.Errorf("%w: add proposal key package invalid: %w", ErrInvalidProposal, err)
 	}
@@ -343,6 +350,10 @@ func (pf *ProposalFilter) validateSingleProposal(
 			if proposal.ReInit.Version < pf.groupContext.Version {
 				return fmt.Errorf("reinit version %d is less than current group version %d: %w",
 					proposal.ReInit.Version, pf.groupContext.Version, ErrInvalidProposal)
+			}
+			// The new group must use a version this library implements, which is mls10 only.
+			if proposal.ReInit.Version != keypackages.MLS10 {
+				return fmt.Errorf("reinit version %d: %w: %w", proposal.ReInit.Version, ErrUnsupportedProtocolVersion, ErrInvalidProposal)
 			}
 		}
 
