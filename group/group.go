@@ -878,6 +878,12 @@ func (g *Group) RemoveMember(leafIndex LeafNodeIndex) (*Proposal, error) {
 // This is the main function to advance the group to a new epoch.
 // It generates a Commit message (as a PublicMessage by default) that should be
 // broadcast to the group. A Welcome message should also be generated for new members.
+//
+// externalPsks must be empty. RFC 9420 §8.4 lets a PSK enter the key schedule only through a
+// PreSharedKey proposal of the Commit, so that the other members and the joiners use it too. To
+// commit with a PSK, load its value with LoadPsk (or a PSKStore) and store a PreSharedKey proposal
+// before calling Commit. A non-empty externalPsks returns an error wrapping ErrInvalidProposal: it
+// used to be mixed into the committer's key schedule alone, which split the group.
 func (g *Group) Commit(
 	sigPrivKey *ciphersuite.SignaturePrivateKey,
 	sigPubKey *ciphersuite.SignaturePublicKey,
@@ -886,7 +892,8 @@ func (g *Group) Commit(
 	return g.CommitWithContext(context.Background(), sigPrivKey, sigPubKey, externalPsks, framing.WireFormatPublicMessage)
 }
 
-// CommitWithFormat creates a Commit using a specific wire format.
+// CommitWithFormat creates a Commit using a specific wire format. externalPsks must be empty, as
+// for Commit.
 func (g *Group) CommitWithFormat(
 	sigPrivKey *ciphersuite.SignaturePrivateKey,
 	sigPubKey *ciphersuite.SignaturePublicKey,
@@ -896,7 +903,8 @@ func (g *Group) CommitWithFormat(
 	return g.CommitWithContext(context.Background(), sigPrivKey, sigPubKey, externalPsks, format)
 }
 
-// CommitWithContext creates a Commit with support for context cancellation.
+// CommitWithContext creates a Commit with support for context cancellation. externalPsks must be
+// empty, as for Commit.
 func (g *Group) CommitWithContext(
 	ctx context.Context,
 	sigPrivKey *ciphersuite.SignaturePrivateKey,
@@ -904,6 +912,12 @@ func (g *Group) CommitWithContext(
 	externalPsks []schedule.Psk,
 	format framing.WireFormat,
 ) (*StagedCommit, error) {
+	// RFC 9420 §8.4: the PSKs of the key schedule are exactly those of the PreSharedKey proposals of the
+	// Commit, in the order of GroupSecrets.psks. A PSK given here would not be signaled to anyone.
+	if len(externalPsks) > 0 {
+		return nil, fmt.Errorf("commit with %d PSKs outside PreSharedKey proposals: use LoadPsk and a PreSharedKey proposal: %w",
+			len(externalPsks), ErrInvalidProposal)
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -1101,14 +1115,12 @@ func (g *Group) CommitWithContext(
 	// Clone joiner_secret BEFORE ComputePskSecret zeroes it via HKDFExtract.
 	// The clone is stored in StagedCommit.JoinerSecret for use by CreateWelcome.
 	joinerSecretForWelcome := joinerSecretVal.Clone()
-	// Collect PSKs from proposals (RFC §8.4); merge with any externally supplied PSKs.
+	// Collect the PSKs named in the Commit's proposals (RFC §8.4).
 	proposalPsks, err := g.collectPSKsFromProposals(proposals)
 	if err != nil {
 		return nil, fmt.Errorf("collecting PSKs from proposals: %w", err)
 	}
-	allPsks := append([]schedule.Psk(nil), proposalPsks...)
-	allPsks = append(allPsks, externalPsks...)
-	if _, err = newKS.ComputePskSecret(allPsks); err != nil {
+	if _, err = newKS.ComputePskSecret(proposalPsks); err != nil {
 		return nil, fmt.Errorf("new epoch psk secret: %w", err)
 	}
 	if _, err = newKS.ComputeEpochSecret(newGCBytes); err != nil {
