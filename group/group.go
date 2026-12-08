@@ -1981,6 +1981,26 @@ func commitRemovesLeaf(proposals []*Proposal, leaf LeafNodeIndex) bool {
 	return false
 }
 
+// validateUpdatePathParentKeys checks for duplicate keys in parents outside the sender's
+// direct path. The direct path holds the UpdatePath's own keys (RFC 9420 §12.4.2).
+func validateUpdatePathParentKeys(tree *treesync.RatchetTree, directPath []treesync.NodeIndex, pathKeys map[string]bool) error {
+	onDirectPath := make(map[treesync.NodeIndex]bool, len(directPath))
+	for _, n := range directPath {
+		onDirectPath[n] = true
+	}
+	for i := 1; i < len(tree.Nodes); i += 2 { // parent nodes have odd indices
+		n := treesync.NodeIndex(i)
+		if onDirectPath[n] {
+			continue
+		}
+		node := &tree.Nodes[i]
+		if node.State == treesync.NodeStatePresent && node.EncryptionKey != nil && pathKeys[string(node.EncryptionKey.Bytes())] {
+			return fmt.Errorf("UpdatePath key duplicates the key of parent node %d: %w", n, ErrInvalidProposal)
+		}
+	}
+	return nil
+}
+
 // decryptPathSecret decrypts the path secret from an UpdatePath for this receiver.
 // Traverse the sender's filtered copath looking for the receiver's node in the resolution,
 // decrypts with HPKE and derives forward to obtain the commit_secret.
@@ -2048,6 +2068,11 @@ func (g *Group) decryptPathSecret(
 					return nil, fmt.Errorf("UpdatePath key duplicates existing tree leaf key: %w", ErrInvalidProposal)
 				}
 			}
+		}
+		// RFC 9420 §12.4.2: no UpdatePath key may appear in any node of the new tree, parent nodes included.
+		// A key copied below the receiver's level is not caught by the derivation of the path secrets.
+		if err := validateUpdatePathParentKeys(tree, directPath, pathKeys); err != nil {
+			return nil, err
 		}
 	}
 

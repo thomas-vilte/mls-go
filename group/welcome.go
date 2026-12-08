@@ -3,6 +3,8 @@ package group
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -920,6 +922,29 @@ func openWelcome(
 	}, nil
 }
 
+// deriveJoinerPathNodeKey derives the private key of a node of the committer's path from its path secret
+// ps, checks that it matches the public key nodePub that the tree holds for the node, and returns it with
+// the path secret of the next node (RFC 9420 §12.4.3.1).
+func deriveJoinerPathNodeKey(cs ciphersuite.CipherSuite, ps *ciphersuite.Secret, nodePub *ecdh.PublicKey) (privKey []byte, next *ciphersuite.Secret, err error) {
+	nodeSecret, err := ps.DeriveSecret(cs, "node")
+	if err != nil {
+		return nil, nil, fmt.Errorf("deriving node secret: %w", err)
+	}
+	priv, err := ciphersuite.DeriveKeyPair(cs, nodeSecret.AsSlice())
+	secureZeroSecret(nodeSecret)
+	if err != nil {
+		return nil, nil, fmt.Errorf("deriving key pair: %w", err)
+	}
+	if nodePub == nil || !bytes.Equal(priv.PublicKey().Bytes(), nodePub.Bytes()) {
+		return nil, nil, errors.New("path_secret does not match the public key of the node")
+	}
+	next, err = ps.DeriveSecret(cs, "path")
+	if err != nil {
+		return nil, nil, fmt.Errorf("deriving the next path secret: %w", err)
+	}
+	return priv.Bytes(), next, nil
+}
+
 func joinFromWelcome(
 	ctx context.Context,
 	welcome *Welcome,
@@ -1134,14 +1159,16 @@ func joinFromWelcome(
 				}
 				started = true
 			}
-			nodeSecret, nsErr := ps.DeriveSecret(welcome.CipherSuite, "node")
-			if nsErr == nil {
-				privKey, pkErr := ciphersuite.DeriveKeyPair(welcome.CipherSuite, nodeSecret.AsSlice())
-				if pkErr == nil {
-					group.setPathNodePrivKey(nodeIdx, privKey.Bytes())
-				}
+			// RFC 9420 §12.4.3.1: the private key derived for each node MUST be the one that
+			// corresponds to the public key of the node. A path_secret that does not match the tree
+			// would leave the joiner with wrong keys, so the Welcome is rejected.
+			privKey, next, err := deriveJoinerPathNodeKey(welcome.CipherSuite, ps, ratchetTree.Nodes[nodeIdx].EncryptionKey)
+			if err != nil {
+				zeroPathKeys(group.pathNodePrivKeys)
+				return nil, fmt.Errorf("%w: node %d: %w", ErrWelcomeInvalidGroupSecrets, nodeIdx, err)
 			}
-			ps, _ = ps.DeriveSecret(welcome.CipherSuite, "path")
+			group.setPathNodePrivKey(nodeIdx, privKey)
+			ps = next
 		}
 	}
 
