@@ -2,6 +2,7 @@ package group
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/thomas-vilte/mls-go/credentials"
@@ -529,16 +530,43 @@ type ExternalSender struct {
 	Credential   *credentials.Credential
 }
 
+// validateGroupContextExtensionPayloads checks the payload of the GroupContext extensions whose
+// format this library knows: external_senders (RFC 9420 §12.1.8.1) and required_capabilities
+// (§11.1). Other extension types are opaque here. A payload that does not parse would let members
+// that parse it strictly disagree with this one about the group.
+func validateGroupContextExtensionPayloads(exts []Extension) error {
+	for _, ext := range exts {
+		switch ext.Type {
+		case mlsext.ExtensionTypeExternalSenders:
+			if _, err := parseExternalSenders(ext.Data); err != nil {
+				return fmt.Errorf("external_senders extension: %w", err)
+			}
+		case mlsext.ExtensionTypeRequiredCapabilities:
+			if _, err := mlsext.UnmarshalRequiredCapabilities(ext.Data); err != nil {
+				return fmt.Errorf("required_capabilities extension: %w", err)
+			}
+		}
+	}
+
+	return nil
+}
+
 // parseExternalSenders deserializes an ExternalSenders extension payload.
 //
 // RFC 9420 §12.1.8.1: ExternalSender external_senders<V> — the data is
 // a VL-prefixed vector of ExternalSender structs, each encoded as
 // VL(signature_key) || Credential (inline TLS encoding, no extra VL wrapper).
+//
+// The payload must be exactly the vector, and every signature_key must be non-empty: bytes after the
+// vector or an empty key make the extension invalid.
 func parseExternalSenders(data []byte) ([]ExternalSender, error) {
 	r := tls.NewReader(data)
 	innerBytes, err := r.ReadVLBytes()
 	if err != nil {
 		return nil, fmt.Errorf("reading external_senders vector: %w", err)
+	}
+	if r.Remaining() != 0 {
+		return nil, fmt.Errorf("%d bytes after the external_senders vector", r.Remaining())
 	}
 	r2 := tls.NewReader(innerBytes)
 	var senders []ExternalSender
@@ -546,6 +574,9 @@ func parseExternalSenders(data []byte) ([]ExternalSender, error) {
 		sigKey, err := r2.ReadVLBytes()
 		if err != nil {
 			return nil, fmt.Errorf("reading external sender signature key: %w", err)
+		}
+		if len(sigKey) == 0 {
+			return nil, errors.New("external sender signature key is empty")
 		}
 		cred, err := credentials.UnmarshalCredentialFromReader(r2)
 		if err != nil {

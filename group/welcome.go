@@ -914,6 +914,11 @@ func openWelcome(
 		return nil, fmt.Errorf("%w: group info version 0x%04x", ErrUnsupportedProtocolVersion, uint16(groupInfo.GroupContext.Version))
 	}
 
+	// The payloads of the known GroupContext extensions must parse.
+	if err := validateGroupContextExtensionPayloads(groupInfo.GroupContext.Extensions); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrGroupInfoUnmarshal, err)
+	}
+
 	return &openedWelcome{
 		groupSecrets: groupSecrets,
 		groupInfo:    groupInfo,

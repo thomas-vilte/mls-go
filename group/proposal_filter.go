@@ -379,6 +379,10 @@ func (pf *ProposalFilter) validateSingleProposal(
 	case ProposalTypeGroupContextExtensions:
 		// RFC §12.1.7: verify all existing members support the new required_capabilities
 		if proposal.GroupContextExtensions != nil {
+			// The payloads of the known extensions must parse.
+			if err := validateGroupContextExtensionPayloads(proposal.GroupContextExtensions.Extensions); err != nil {
+				return fmt.Errorf("GroupContextExtensions: %w: %w", err, ErrInvalidProposal)
+			}
 			if err := pf.validateGCEMemberCompatibility(proposal.GroupContextExtensions.Extensions, lc.replaced); err != nil {
 				return err
 			}

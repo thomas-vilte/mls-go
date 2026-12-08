@@ -519,6 +519,11 @@ func NewGroup(
 		groupExtensions = []Extension{}
 	}
 
+	// The payloads of the known GroupContext extensions must parse.
+	if err := validateGroupContextExtensionPayloads(groupExtensions); err != nil {
+		return nil, fmt.Errorf("invalid group context extensions: %w", err)
+	}
+
 	// Create ratchet tree with 1 leaf
 	ratchetTree := treesync.NewRatchetTree(1, cipherSuite)
 
