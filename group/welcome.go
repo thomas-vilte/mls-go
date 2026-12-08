@@ -906,6 +906,11 @@ func openWelcome(
 		return nil, fmt.Errorf("%w: welcome 0x%04x, group info 0x%04x",
 			ErrWelcomeCipherSuiteMismatch, uint16(welcome.CipherSuite), uint16(groupInfo.GroupContext.CipherSuite))
 	}
+	// RFC 9420 §8.1, §11.1: the GroupContext version is mls10, the version of the KeyPackage and the
+	// only one this library implements.
+	if groupInfo.GroupContext.Version != keypackages.MLS10 {
+		return nil, fmt.Errorf("%w: group info version 0x%04x", ErrUnsupportedProtocolVersion, uint16(groupInfo.GroupContext.Version))
+	}
 
 	return &openedWelcome{
 		groupSecrets: groupSecrets,
