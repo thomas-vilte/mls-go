@@ -1916,6 +1916,9 @@ func (g *Group) processReceivedCommit(
 		if err := validateCredentialTypeSupportedInTree(treeAfterProposals, commit.Path.LeafNode.Credential.CredentialType, &senderLeafIdx); err != nil {
 			return fmt.Errorf("invalid update path leaf node: %w", err)
 		}
+		if err := validateCredentialsInUseSupported(treeAfterProposals, commit.Path.LeafNode.Capabilities, map[treesync.LeafIndex]bool{senderLeafIdx: true}); err != nil {
+			return fmt.Errorf("invalid update path leaf node: %w", err)
+		}
 		// RFC §12.4.2: the UpdatePath.LeafNode.EncryptionKey MUST differ from the
 		// sender's current leaf key (forward secrecy — the old key must be retired).
 		if senderLeaf := g.ratchetTree.GetLeaf(senderLeafIdx); senderLeaf != nil && senderLeaf.LeafData != nil {

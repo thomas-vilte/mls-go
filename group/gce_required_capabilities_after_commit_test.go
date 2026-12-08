@@ -93,13 +93,24 @@ func requireExtension(ext uint16) *Proposal {
 // encryption_key and the current LeafNode capabilities plus the extensions in addExts.
 func newSignedUpdate(t *testing.T, g *Group, user *testUser, addExts ...uint16) *Proposal {
 	t.Helper()
+	return newSignedUpdateWithLeaf(t, g, user, func(leaf *treesync.LeafNodeData) {
+		leaf.Capabilities.Extensions = append(leaf.Capabilities.Extensions, addExts...)
+	})
+}
+
+// newSignedUpdateWithLeaf returns an Update proposal of the member of g, signed by user, whose LeafNode
+// has a new encryption_key, the current credential and a copy of the current capabilities, changed
+// by edit.
+func newSignedUpdateWithLeaf(t *testing.T, g *Group, user *testUser, edit func(*treesync.LeafNodeData)) *Proposal {
+	t.Helper()
 	current := g.ratchetTree.GetLeaf(treesync.LeafIndex(g.ownLeafIndex)).LeafData
 	key, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
 	caps := *current.Capabilities
-	caps.Extensions = append(slices.Clone(caps.Extensions), addExts...)
+	caps.Extensions = slices.Clone(caps.Extensions)
+	caps.Credentials = slices.Clone(caps.Credentials)
 	leaf := &treesync.LeafNodeData{
 		EncryptionKey:   key.PublicKey().Bytes(),
 		SignatureKeyRaw: append([]byte(nil), current.SigKeyBytes()...),
@@ -107,6 +118,7 @@ func newSignedUpdate(t *testing.T, g *Group, user *testUser, addExts ...uint16) 
 		Capabilities:    &caps,
 		LeafNodeSource:  2,
 	}
+	edit(leaf)
 	sig, err := ciphersuite.SignWithLabel(user.sigPriv, "LeafNodeTBS",
 		leaf.MarshalTBSWithContext(g.groupContext.GroupID.AsSlice(), uint32(g.ownLeafIndex)))
 	if err != nil {
@@ -115,8 +127,8 @@ func newSignedUpdate(t *testing.T, g *Group, user *testUser, addExts ...uint16) 
 	return &Proposal{Type: ProposalTypeUpdate, Update: &UpdateProposal{LeafNode: &keypackages.LeafNode{
 		EncryptionKey:     leaf.EncryptionKey,
 		SignatureKeyBytes: leaf.SignatureKeyRaw,
-		Credential:        current.Credential,
-		Capabilities:      treeSyncToKeyPackageCapabilities(&caps),
+		Credential:        leaf.Credential,
+		Capabilities:      treeSyncToKeyPackageCapabilities(leaf.Capabilities),
 		Signature:         sig.AsSlice(),
 		LeafNodeSource:    2,
 	}}}
