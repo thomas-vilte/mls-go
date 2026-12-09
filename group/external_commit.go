@@ -401,6 +401,9 @@ func ExternalCommit(
 	initSecret := ciphersuite.NewSecret(sharedSecret)
 	newKS := schedule.NewKeySchedule(cs, initSecret)
 	commitSecret := pathSecrets[len(pathSecrets)-1]
+	// The key schedule erases commit_secret, so the staged commit keeps its own copy.
+	rootPathSecret := commitSecret.Clone()
+	defer func() { secureZeroSecret(rootPathSecret) }()
 	newKS.SetCommitSecret(commitSecret)
 	if _, err = newKS.ComputeJoinerSecret(newGCBytes); err != nil {
 		return nil, nil, fmt.Errorf("computing joiner secret: %w", err)
@@ -483,12 +486,13 @@ func ExternalCommit(
 		commit:                  commit,
 		proposals:               []*Proposal{externalInitProposal},
 		authenticatedContent:    ac,
-		rootPathSecret:          commitSecret,
+		rootPathSecret:          rootPathSecret,
 		precomputedEpochSecrets: epochSecrets,
 		precomputedGroupContext: newGC,
 		precomputedInterimHash:  newInterimHash,
 	}
 
+	rootPathSecret = nil // The staged commit owns the secret now.
 	return group, stagedCommit, nil
 }
 

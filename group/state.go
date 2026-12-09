@@ -17,7 +17,8 @@ import (
 // stateVersion is the StateData format that MarshalState writes. Version 1 guarantees a confirmation tag
 // and an RFC 9420 §8.2 interim transcript hash for every epoch, epoch 0 included. Version 2
 // stores cached PSKs with hex-encoded keys and records the initial PSK usage of a reinit or branch group.
-const stateVersion = 2
+// Version 3 stores the resumption secrets that the group derived apart from the PSKs the application loaded.
+const stateVersion = 3
 
 // StateData represents the serialized state of an MLS group.
 //
@@ -71,7 +72,11 @@ type StateData struct {
 	// epoch), and encoding/json replaces invalid UTF-8 in map keys, so binary keys are encoded before writing state.
 	CachedPsksHex map[string][]byte `json:"cached_psks_hex,omitempty"`
 	// InitialPSKUsage is the reinit or branch usage that the first Commit of a group at epoch 0 carries.
-	InitialPSKUsage      uint8                         `json:"initial_psk_usage,omitempty"`
+	InitialPSKUsage uint8 `json:"initial_psk_usage,omitempty"`
+	// ResumptionPsksHex holds the resumption secrets that the group derived (its recent epochs and the source
+	// epoch of a reinit or branch), with hex-encoded ResumptionPskCacheKey keys. Before stateVersion 3 they
+	// were part of CachedPsksHex.
+	ResumptionPsksHex    map[string][]byte             `json:"resumption_psks_hex,omitempty"`
 	MyLeafEncryptionKey  []byte                        `json:"my_leaf_encryption_key"`
 	PathNodePrivKeys     map[treesync.NodeIndex][]byte `json:"path_node_priv_keys,omitempty"`
 	PendingUpdatePrivKey []byte                        `json:"pending_update_priv_key,omitempty"`
@@ -120,6 +125,11 @@ func (g *Group) MarshalState() ([]byte, error) {
 		return nil, fmt.Errorf("can only serialize group in operational state")
 	}
 
+	g.pskMu.RLock()
+	cachedPsksHex := hexKeyedPsks(g.cachedPsks)
+	resumptionPskHex := hexKeyedPsks(g.resumptionPsks)
+	g.pskMu.RUnlock()
+
 	state := &StateData{
 		StateVersion:          stateVersion,
 		GroupID:               g.groupID.AsSlice(),
@@ -132,7 +142,8 @@ func (g *Group) MarshalState() ([]byte, error) {
 		EpochSecrets:          g.epochSecrets.MarshalData(),
 		SecretTree:            g.secretTree.MarshalFull(),
 		Members:               make(map[uint32]*MemberStateData),
-		CachedPsksHex:         hexKeyedPsks(g.CachedPsks()),
+		CachedPsksHex:         cachedPsksHex,
+		ResumptionPsksHex:     resumptionPskHex,
 		MyLeafEncryptionKey:   g.myLeafEncryptionKey,
 		PathNodePrivKeys:      g.pathNodePrivKeys,
 		PendingUpdatePrivKey:  g.pendingUpdatePrivKey,
@@ -300,6 +311,14 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 		return nil, err
 	}
 
+	resumptionPsks, err := hexKeyedToPsks(state.ResumptionPsksHex, "resumption PSK")
+	if err != nil {
+		return nil, err
+	}
+	if state.StateVersion < 3 {
+		migrateResumptionPsks(cachedPsks, resumptionPsks, state.GroupID)
+	}
+
 	// Restore Group
 	g := &Group{
 		groupID:               NewGroupID(state.GroupID),
@@ -315,6 +334,7 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 		secretTree:            st,
 		members:               make(map[LeafNodeIndex]*Member),
 		cachedPsks:            cachedPsks,
+		resumptionPsks:        resumptionPsks,
 		myLeafEncryptionKey:   state.MyLeafEncryptionKey,
 		pathNodePrivKeys:      state.PathNodePrivKeys,
 		pendingUpdatePrivKey:  state.PendingUpdatePrivKey,
@@ -414,6 +434,11 @@ func UnmarshalGroupState(data []byte) (*Group, error) {
 		return nil, err
 	}
 
+	// A state saved before the window was enforced can hold the secrets of every past epoch.
+	for _, secret := range g.pruneResumptionPsks(state.GroupID, state.Epoch) {
+		secureZeroBytes(secret)
+	}
+
 	return g, nil
 }
 
@@ -434,7 +459,7 @@ func (g *Group) restoreLegacyBranchPSKUsage() error {
 			return fmt.Errorf("unmarshaling group state: invalid initial branch PSK proposal: %w", ErrInvalidGroupState)
 		}
 		key := ResumptionPskCacheKey(pid.PskGroupID, pid.PskEpoch)
-		if psk, ok := g.cachedPsk(key); !ok || len(psk) != g.cipherSuite.HashLength() {
+		if psk, ok := g.resumptionPsk(key); !ok || len(psk) != g.cipherSuite.HashLength() {
 			return fmt.Errorf("unmarshaling group state: legacy branch PSK is missing or invalid: %w", ErrInvalidGroupState)
 		}
 		g.initialPSKUsage = schedule.ResumptionUsageBranch
@@ -449,7 +474,7 @@ func hexKeyedPsks(psks map[string][]byte) map[string][]byte {
 	}
 	out := make(map[string][]byte, len(psks))
 	for k, v := range psks {
-		out[hex.EncodeToString([]byte(k))] = v
+		out[hex.EncodeToString([]byte(k))] = append([]byte(nil), v...)
 	}
 	return out
 }
@@ -463,15 +488,31 @@ func restoreCachedPsks(state *StateData) (map[string][]byte, error) {
 		}
 		return state.CachedPsks, nil
 	}
-	out := make(map[string][]byte, len(state.CachedPsksHex))
-	for k, v := range state.CachedPsksHex {
+	return hexKeyedToPsks(state.CachedPsksHex, "cached PSK")
+}
+
+// hexKeyedToPsks decodes the hex-encoded keys of psks. It never returns a nil map.
+func hexKeyedToPsks(psks map[string][]byte, what string) (map[string][]byte, error) {
+	out := make(map[string][]byte, len(psks))
+	for k, v := range psks {
 		key, err := hex.DecodeString(k)
 		if err != nil {
-			return nil, fmt.Errorf("unmarshaling group state: cached PSK key %q is not hex: %w", k, ErrInvalidGroupState)
+			return nil, fmt.Errorf("unmarshaling group state: %s key %q is not hex: %w", what, k, ErrInvalidGroupState)
 		}
 		out[string(key)] = v
 	}
 	return out, nil
+}
+
+// migrateResumptionPsks moves the resumption secrets of groupID, which a state saved before stateVersion 3
+// kept among the cached PSKs, from cached to resumption, so that the window of maxResumptionEpochs bounds them.
+func migrateResumptionPsks(cached, resumption map[string][]byte, groupID []byte) {
+	for k, v := range cached {
+		if len(k) == len(groupID)+8 && k[:len(groupID)] == string(groupID) {
+			resumption[k] = v
+			delete(cached, k)
+		}
+	}
 }
 
 // migrateLegacyTranscript completes a state saved before stateVersion 1. Such a state can lack the

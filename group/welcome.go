@@ -1179,7 +1179,7 @@ func joinFromWelcome(
 	// resumption PSK proposals referencing this epoch can resolve it.
 	if epochSecrets.ResumptionSecret != nil {
 		rKey := ResumptionPskCacheKey(groupContext.GroupID.AsSlice(), groupContext.Epoch.AsUint64())
-		group.cachedPsks[rKey] = append([]byte(nil), epochSecrets.ResumptionSecret.AsSlice()...)
+		group.storeResumptionPsk(rKey, append([]byte(nil), epochSecrets.ResumptionSecret.AsSlice()...))
 	}
 
 	for i := treesync.LeafIndex(0); i < treesync.LeafIndex(ratchetTree.NumLeaves); i++ {

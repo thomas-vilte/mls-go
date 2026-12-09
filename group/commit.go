@@ -273,7 +273,7 @@ type StagedCommit struct {
 	proposals            []*Proposal
 	proposalSenders      []LeafNodeIndex // Per-proposal sender indices (parallel to proposals)
 	authenticatedContent *framing.AuthenticatedContent
-	rootPathSecret       *ciphersuite.Secret // commit_secret; zeroed by key schedule during Commit()
+	rootPathSecret       *ciphersuite.Secret // commit_secret; erased when the commit is merged or discarded
 	// Precomputed by committer in Commit() — nil for receivers
 	precomputedEpochSecrets *schedule.EpochSecrets
 	precomputedGroupContext *GroupContext
@@ -358,12 +358,22 @@ func (sc *StagedCommit) JoinerSecret() *ciphersuite.Secret {
 	return sc.joinerSecret.Clone()
 }
 
-// RootPathSecret returns a copy of the commit secret.
+// RootPathSecret returns a copy of the commit secret (all zeros for a commit without a path), or nil once the
+// commit has been merged or discarded.
 func (sc *StagedCommit) RootPathSecret() *ciphersuite.Secret {
 	if sc == nil || sc.rootPathSecret == nil {
 		return nil
 	}
 	return sc.rootPathSecret.Clone()
+}
+
+// releaseRootPathSecret erases the commit secret held by sc.
+func (sc *StagedCommit) releaseRootPathSecret() {
+	if sc == nil || sc.rootPathSecret == nil {
+		return
+	}
+	sc.rootPathSecret.SecureZero()
+	sc.rootPathSecret = nil
 }
 
 // PskIDs returns the PSK identifiers used by the staged commit.

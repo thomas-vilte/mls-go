@@ -945,7 +945,7 @@ func (s *Server) Commit(_ context.Context, req *proto.CommitRequest) (*proto.Com
 
 	// staged.JoinerSecret is the actual joiner_secret = ExpandWithLabel(intermediate, "joiner", GC, Nh),
 	// cloned in CommitWithFormat before ComputePskSecret zeroes it via HKDFExtract.
-	// staged.RootPathSecret (commit_secret) is also zeroed by that point — don't use it.
+	// staged.RootPathSecret is the commit_secret, not the joiner_secret.
 	joinerSecret := staged.JoinerSecret()
 
 	// Save old-epoch sender_data_secret and SecretTree for PrivateMessage encryption below.

@@ -43,7 +43,7 @@ func TestBranchDoesNotAliasResumptionSecret(t *testing.T) {
 	}
 
 	key := ResumptionPskCacheKey(oldGroup.groupID.AsSlice(), oldGroup.epoch.AsUint64())
-	want, ok := branch.cachedPsk(key)
+	want, ok := branch.resumptionPsk(key)
 	if !ok || len(want) == 0 {
 		t.Fatalf("branch has no cached resumption PSK under its branch key")
 	}
@@ -52,7 +52,7 @@ func TestBranchDoesNotAliasResumptionSecret(t *testing.T) {
 	// Erase the old epoch's resumption secret in place, as EpochSecrets().Zero does.
 	oldGroup.epochSecrets.ResumptionSecret.SecureZero()
 
-	got, _ := branch.cachedPsk(key)
+	got, _ := branch.resumptionPsk(key)
 	if !bytes.Equal(got, saved) {
 		t.Fatalf("branch PSK changed to %x after the old group's resumption secret was erased; the branch must keep its own copy", got)
 	}
