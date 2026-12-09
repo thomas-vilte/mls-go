@@ -938,7 +938,7 @@ func TestBranch(t *testing.T) {
 	// Branch group should have a resumption PSK cached
 	oldGC := g.GroupContext()
 	resumptionKey := ResumptionPskCacheKey(oldGC.GroupID.AsSlice(), oldGC.Epoch.AsUint64())
-	if _, ok := branchGroup.cachedPsks[resumptionKey]; !ok {
+	if _, ok := branchGroup.resumptionPsks[resumptionKey]; !ok {
 		t.Error("resumption PSK not loaded in branch group")
 	}
 }

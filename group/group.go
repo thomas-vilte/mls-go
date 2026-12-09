@@ -6,6 +6,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -103,8 +104,14 @@ type Group struct {
 	state                 GroupState
 	secretTree            *secrettree.Tree
 	pskMu                 sync.RWMutex
-	cachedPsks            map[string][]byte
-	PSKStore              PSKStore
+	// cachedPsks holds the PSKs loaded by the application (LoadPsk, the PSKs given to a join), keyed by psk_id.
+	// External PSKs are resolved only here and in PSKStore.
+	cachedPsks map[string][]byte
+	// resumptionPsks holds the resumption secrets that the group derived itself, keyed by ResumptionPskCacheKey.
+	// It is a separate key space, so an external psk_id never resolves to a resumption secret (RFC 9420 §8.4).
+	// The group's own secrets are kept for the last maxResumptionEpochs epochs (§8.6).
+	resumptionPsks map[string][]byte
+	PSKStore       PSKStore
 	// paddingSize controls the block size used to pad encrypted application
 	// messages (RFC 9420 §14). Zero disables padding.
 	paddingSize int
@@ -273,6 +280,7 @@ func (g *Group) DiscardPendingCommit() error {
 	if g.pendingCommit != nil {
 		zeroPathKeys(g.pendingCommit.pathPrivKeys)
 		g.pendingCommit.pathPrivKeys = nil
+		g.pendingCommit.releaseRootPathSecret()
 		g.pendingCommit.discarded = true
 	}
 	g.pendingCommit = nil
@@ -316,11 +324,16 @@ func (g *Group) SecretTree() *secrettree.Tree { return g.secretTree }
 
 // CachedPsks returns a snapshot of the PSK cache (resumption PSKs and LoadPsk
 // entries). The returned map is a deep copy — safe to read after the call.
+// Resumption PSKs are keyed by ResumptionPskCacheKey and, when a LoadPsk entry
+// has the same key, take its place in the snapshot.
 func (g *Group) CachedPsks() map[string][]byte {
 	g.pskMu.RLock()
 	defer g.pskMu.RUnlock()
-	out := make(map[string][]byte, len(g.cachedPsks))
+	out := make(map[string][]byte, len(g.cachedPsks)+len(g.resumptionPsks))
 	for k, v := range g.cachedPsks {
+		out[k] = append([]byte(nil), v...)
+	}
+	for k, v := range g.resumptionPsks {
 		out[k] = append([]byte(nil), v...)
 	}
 	return out
@@ -440,6 +453,10 @@ type epochState struct {
 
 // maxCachedEpochs is the number of past epochs to keep for out-of-order decryption.
 const maxCachedEpochs = 5
+
+// maxResumptionEpochs is the number of the group's own epochs, the current one included, whose resumption
+// secret is kept for resumption PSKs (RFC 9420 §8.6). Older ones are erased.
+const maxResumptionEpochs = 5
 
 // cacheOldEpoch saves an old epoch's decryption material into epochHistory so
 // out-of-order messages from that epoch can still be decrypted and verified
@@ -934,8 +951,10 @@ func (g *Group) CommitWithContext(
 	// it runs only for an attempt that started in StateOperational, which holds no staged keys.
 	pathPrivKeys := make(map[treesync.NodeIndex][]byte)
 	committed := false
+	var rootPathSecret *ciphersuite.Secret
 	defer func() {
 		if !committed {
+			secureZeroSecret(rootPathSecret)
 			zeroPathKeys(pathPrivKeys)
 			secureZeroBytes(g.pendingLeafKey)
 			g.pendingLeafKey = nil
@@ -1107,6 +1126,9 @@ func (g *Group) CommitWithContext(
 	newGCBytes := newGC.Marshal()
 	newKS := schedule.NewKeySchedule(g.cipherSuite, g.epochSecrets.InitSecret)
 	defer newKS.Zero()
+	// The key schedule erases commit_secret when it derives joiner_secret, so the staged commit keeps its own
+	// copy for RootPathSecret.
+	rootPathSecret = commitSecret.Clone()
 	newKS.SetCommitSecret(commitSecret)
 	joinerSecretVal, err := newKS.ComputeJoinerSecret(newGCBytes)
 	if err != nil {
@@ -1165,7 +1187,7 @@ func (g *Group) CommitWithContext(
 		proposals:               proposals,
 		proposalSenders:         proposalSenders,
 		authenticatedContent:    ac,
-		rootPathSecret:          commitSecret,
+		rootPathSecret:          rootPathSecret,
 		joinerSecret:            joinerSecretForWelcome,
 		precomputedEpochSecrets: newEpochSecrets,
 		precomputedGroupContext: newGC,
@@ -1181,7 +1203,7 @@ func (g *Group) CommitWithContext(
 		pathPrivKeys:            pathPrivKeys,
 	}
 
-	// The staged commit owns the path keys from here on. The deferred cleanup must not erase them.
+	// The staged commit owns the commit secret and path keys from here on.
 	committed = true
 	g.pendingCommit = stagedCommit
 	g.state = StatePendingCommit
@@ -2216,6 +2238,7 @@ type commitSnapshot struct {
 	confirmationTag        []byte
 	interimTranscriptHash  []byte
 	cachedPsks             map[string][]byte
+	resumptionPsks         map[string][]byte
 	myLeafEncryptionKey    []byte
 	pendingLeafKey         []byte
 	pendingUpdatePrivKey   []byte
@@ -2244,6 +2267,7 @@ func (g *Group) atomicCommit(apply func() error) error {
 func (g *Group) snapshotForCommit() *commitSnapshot {
 	g.pskMu.RLock()
 	cachedPsks := maps.Clone(g.cachedPsks)
+	resumptionPsks := maps.Clone(g.resumptionPsks)
 	g.pskMu.RUnlock()
 	snap := &commitSnapshot{
 		epoch:                 g.epoch,
@@ -2256,6 +2280,7 @@ func (g *Group) snapshotForCommit() *commitSnapshot {
 		confirmationTag:       g.confirmationTag,
 		interimTranscriptHash: g.interimTranscriptHash,
 		cachedPsks:            cachedPsks,
+		resumptionPsks:        resumptionPsks,
 		// The three leaf keys are not copied. A rejected commit never replaces them: their replacement waits
 		// for the confirmed commit (mergeCommit), so the slices are still the group's keys when restored.
 		myLeafEncryptionKey:    g.myLeafEncryptionKey,
@@ -2295,6 +2320,7 @@ func (s *commitSnapshot) restore(g *Group) {
 	g.interimTranscriptHash = s.interimTranscriptHash
 	g.pskMu.Lock()
 	g.cachedPsks = s.cachedPsks
+	g.resumptionPsks = s.resumptionPsks
 	g.pskMu.Unlock()
 	g.myLeafEncryptionKey = s.myLeafEncryptionKey
 	g.pendingLeafKey = s.pendingLeafKey
@@ -2795,16 +2821,14 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 	}
 
 	// Cache resumption secret for this epoch (keyed by group_id + epoch)
-	// so future resumption PSK proposals can resolve it.
+	// so future resumption PSK proposals can resolve it. The secrets of the
+	// epochs that leave the window are erased below, once nothing can fail.
+	var evictedResumption [][]byte
 	if g.epochSecrets.ResumptionSecret != nil {
-		rKey := ResumptionPskCacheKey(g.groupContext.GroupID.AsSlice(), g.groupContext.Epoch.AsUint64())
-		secret := append([]byte(nil), g.epochSecrets.ResumptionSecret.AsSlice()...)
-		g.pskMu.Lock()
-		if g.cachedPsks == nil {
-			g.cachedPsks = make(map[string][]byte)
-		}
-		g.cachedPsks[rKey] = secret
-		g.pskMu.Unlock()
+		gid := g.groupContext.GroupID.AsSlice()
+		epoch := g.groupContext.Epoch.AsUint64()
+		g.storeResumptionPsk(ResumptionPskCacheKey(gid, epoch), append([]byte(nil), g.epochSecrets.ResumptionSecret.AsSlice()...))
+		evictedResumption = g.pruneResumptionPsks(gid, epoch)
 	}
 
 	// Save committed proposals before clearing (used by HandlePendingReInitCommit).
@@ -2832,6 +2856,7 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 	if g.pendingCommit != nil && !ownCommitMerged {
 		zeroPathKeys(g.pendingCommit.pathPrivKeys)
 		g.pendingCommit.pathPrivKeys = nil
+		g.pendingCommit.releaseRootPathSecret()
 		g.pendingCommit.discarded = true
 	}
 	// Apply the new leaf HPKE private key generated during Commit() now that the commit is confirmed.
@@ -2856,6 +2881,13 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 	} else {
 		g.state = StateOperational
 	}
+
+	// The resumption secrets that left the window are erased once nothing can fail (RFC 9420 §8.6).
+	for _, secret := range evictedResumption {
+		secureZeroBytes(secret)
+	}
+	// The commit_secret of the merged commit belongs to the epoch now in use and is not kept (RFC 9420 §9.2).
+	stagedCommit.releaseRootPathSecret()
 	return nil
 }
 
@@ -2994,7 +3026,7 @@ func (g *Group) collectPSKsFromProposals(proposals []*Proposal) ([]schedule.Psk,
 
 func (g *Group) resolveProposalPSK(pid *PskID) ([]byte, error) {
 	if schedule.PskType(pid.PskType) == schedule.PskTypeResumption {
-		if psk, ok := g.cachedPsk(ResumptionPskCacheKey(pid.PskGroupID, pid.PskEpoch)); ok {
+		if psk, ok := g.resumptionPsk(ResumptionPskCacheKey(pid.PskGroupID, pid.PskEpoch)); ok {
 			return psk, nil
 		}
 		if g.PSKStore == nil {
@@ -3608,7 +3640,7 @@ func NewGroupFromReInit(
 	// The first Commit carries the reinit PSK as a PreSharedKey proposal, which RFC 9420 §12.1.4 accepts
 	// only while the reinitialization is processed (initialPSKUsage). The PSK value is the old group's
 	// resumption secret of the epoch after the Commit that covered the ReInit.
-	group.LoadPsk([]byte(ResumptionPskCacheKey(oldGroupID, oldEpoch)), append([]byte(nil), resumptionSecret.AsSlice()...))
+	group.storeResumptionPsk(ResumptionPskCacheKey(oldGroupID, oldEpoch), append([]byte(nil), resumptionSecret.AsSlice()...))
 	group.proposals.AddProposal(newReInitPSKProposal(oldGroupID, oldEpoch, pskNonce), group.ownLeafIndex)
 	group.initialPSKUsage = schedule.ResumptionUsageReinit
 	return group, nil
@@ -3649,9 +3681,9 @@ func (g *Group) BeginBranch(oldGroup *Group) error {
 	}
 	oldGroupID := oldGC.GroupID.AsSlice()
 	oldEpoch := oldGC.Epoch.AsUint64()
-	// LoadPsk keeps the slice it is given. The branch gets its own copy, so it does not share bytes with the
+	// The cache keeps the slice it is given. The branch gets its own copy, so it does not share bytes with the
 	// live epoch secrets of oldGroup.
-	g.LoadPsk([]byte(ResumptionPskCacheKey(oldGroupID, oldEpoch)), append([]byte(nil), secrets.ResumptionSecret.AsSlice()...))
+	g.storeResumptionPsk(ResumptionPskCacheKey(oldGroupID, oldEpoch), append([]byte(nil), secrets.ResumptionSecret.AsSlice()...))
 	g.proposals.AddProposal(NewBranchPSKProposal(append([]byte(nil), oldGroupID...), oldEpoch, nonce), g.ownLeafIndex)
 	g.initialPSKUsage = schedule.ResumptionUsageBranch
 	return nil
@@ -3954,6 +3986,8 @@ func (g *Group) getExternalSenderSigningKey(senderIndex uint32) ([]byte, error) 
 }
 
 // LoadPsk loads an external PSK into the group's cache for use in PreSharedKey proposals.
+// A value loaded under a ResumptionPskCacheKey also resolves a resumption PSK of that group and epoch
+// when the group does not hold the secret itself.
 func (g *Group) LoadPsk(pskID, pskBytes []byte) {
 	g.pskMu.Lock()
 	defer g.pskMu.Unlock()
@@ -3970,6 +4004,54 @@ func (g *Group) cachedPsk(key string) ([]byte, bool) {
 	defer g.pskMu.RUnlock()
 	psk, ok := g.cachedPsks[key]
 	return psk, ok
+}
+
+// resumptionPsk returns the resumption PSK cached under key, a ResumptionPskCacheKey. The group's own
+// resumption secrets come first; a value the application loaded under that key with LoadPsk, or gave to the
+// join, is the fallback. External PSKs never look here.
+func (g *Group) resumptionPsk(key string) ([]byte, bool) {
+	g.pskMu.RLock()
+	defer g.pskMu.RUnlock()
+	if psk, ok := g.resumptionPsks[key]; ok {
+		return psk, true
+	}
+	psk, ok := g.cachedPsks[key]
+	return psk, ok
+}
+
+// storeResumptionPsk caches secret as the resumption PSK under key, a ResumptionPskCacheKey. The cache keeps
+// the slice.
+func (g *Group) storeResumptionPsk(key string, secret []byte) {
+	g.pskMu.Lock()
+	defer g.pskMu.Unlock()
+	if g.resumptionPsks == nil {
+		g.resumptionPsks = make(map[string][]byte)
+	}
+	g.resumptionPsks[key] = secret
+}
+
+// pruneResumptionPsks removes the resumption secrets of groupID for the epochs before the window of
+// maxResumptionEpochs that ends at epoch, and returns them for the caller to erase. The secrets of other
+// groups (a reinit or branch source) are kept.
+func (g *Group) pruneResumptionPsks(groupID []byte, epoch uint64) [][]byte {
+	if epoch < maxResumptionEpochs {
+		return nil
+	}
+	cutoff := epoch - maxResumptionEpochs + 1
+	g.pskMu.Lock()
+	defer g.pskMu.Unlock()
+	var evicted [][]byte
+	for k, v := range g.resumptionPsks {
+		if len(k) != len(groupID)+8 || k[:len(groupID)] != string(groupID) {
+			continue
+		}
+		if binary.BigEndian.Uint64([]byte(k[len(groupID):])) < cutoff {
+			evicted = append(evicted, v)
+			delete(g.resumptionPsks, k)
+		}
+	}
+
+	return evicted
 }
 
 func keyPackageToTreeSyncLifetime(lifetime *keypackages.Lifetime) *treesync.LeafNodeLifetime {

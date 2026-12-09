@@ -136,9 +136,9 @@ func TestLegacyGroupStateRestoresCachedPSKs(t *testing.T) {
 			if err := json.Unmarshal(saved, &current); err != nil {
 				t.Fatal(err)
 			}
-			if current.StateVersion != 2 || len(current.CachedPsksHex) != 1 {
-				t.Fatalf("saved state version = %d, hex PSK count = %d; want 2 and 1",
-					current.StateVersion, len(current.CachedPsksHex))
+			if current.StateVersion != stateVersion || len(current.CachedPsksHex) != 1 {
+				t.Fatalf("saved state version = %d, hex PSK count = %d; want %d and 1",
+					current.StateVersion, len(current.CachedPsksHex), stateVersion)
 			}
 		})
 	}
@@ -178,7 +178,9 @@ func TestLegacyBranchStateRequiresResumptionPSK(t *testing.T) {
 			}
 			state.StateVersion = tc.version
 			state.InitialPSKUsage = 0
+			// A state before version 3 kept the resumption PSKs among the cached PSKs.
 			state.CachedPsksHex = nil
+			state.ResumptionPsksHex = nil
 			state.CachedPsks = branch.CachedPsks()
 			data, err = json.Marshal(&state)
 			if err != nil {

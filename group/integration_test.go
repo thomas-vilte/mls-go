@@ -295,7 +295,7 @@ func TestNewGroupFromReInit(t *testing.T) {
 		t.Fatal("key schedule is nil")
 	}
 	// The PSK is cached under the old group's resumption key, for the first Commit to inject (RFC 9420 §11.2).
-	if _, ok := group.cachedPsks[ResumptionPskCacheKey([]byte("old-group-id"), 0)]; !ok {
+	if _, ok := group.resumptionPsks[ResumptionPskCacheKey([]byte("old-group-id"), 0)]; !ok {
 		t.Fatal("resumption PSK not cached under the old group's key")
 	}
 }

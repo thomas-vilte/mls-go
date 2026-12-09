@@ -16,6 +16,7 @@ package schedule
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/internal/tls"
@@ -132,8 +133,8 @@ func (p *Psk) Validate(cs ciphersuite.CipherSuite) error {
 //   - psks: List of PSKs to combine
 //   - cs: Cipher suite for HKDF operations
 //
-// Returns the combined psk_secret, or an error if no PSKs are provided or any
-// PSK is empty.
+// Returns the combined psk_secret, or an error if no PSKs are provided, if
+// there are more than PSKLabel.count can encode (uint16), or if any PSK is empty.
 //
 // RFC 9420 §8.4:
 //
@@ -141,6 +142,9 @@ func (p *Psk) Validate(cs ciphersuite.CipherSuite) error {
 func ComputePskInput(psks []Psk, cs ciphersuite.CipherSuite) ([]byte, error) {
 	if len(psks) == 0 {
 		return nil, fmt.Errorf("no PSKs provided")
+	}
+	if len(psks) > math.MaxUint16 {
+		return nil, fmt.Errorf("too many PSKs: %d (PSKLabel.count and index are uint16, RFC 9420 §8.4)", len(psks))
 	}
 	pskSecret := ciphersuite.ZeroSecretCS(cs)
 	count := uint16(len(psks))
