@@ -2,6 +2,7 @@ package group
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
@@ -27,6 +28,12 @@ import (
 // to remove prior appearance of this member). Receivers accept the Remove only when the leaf's
 // credential identifies the same participant as credential (RFC 9420 §12.2), so removePriorLeaf
 // must point at the joiner's own prior leaf.
+//
+// The joiner checks what the members check, so that it does not produce a Commit that none of them
+// accepts. The payload of the GroupContext extensions must parse and every extension type must be
+// supported (RFC 9420 §13.4). The group's required_capabilities must be supported by this library, and
+// the members must list the credential type of credential (§7.3, §11.1). The LeafNode lists the types
+// that the group requires and the credential types in use.
 func ExternalCommit(
 	groupInfo *Info,
 	cs ciphersuite.CipherSuite,
@@ -49,6 +56,15 @@ func ExternalCommit(
 	if cs != groupInfo.GroupContext.CipherSuite {
 		return nil, nil, fmt.Errorf("cipher suite 0x%04x does not match the group info cipher suite 0x%04x",
 			uint16(cs), uint16(groupInfo.GroupContext.CipherSuite))
+	}
+
+	// The payloads of the known GroupContext extensions must parse, and the joiner must process every
+	// extension type of the GroupContext, as for a Welcome (RFC 9420 §13.4).
+	if err := validateGroupContextExtensionPayloads(groupInfo.GroupContext.Extensions); err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrGroupInfoUnmarshal, err)
+	}
+	if err := checkJoinerSupportsGroupContextExtensions(groupInfo.GroupContext.Extensions); err != nil {
+		return nil, nil, err
 	}
 
 	// Obtain external_pub from GroupInfo extensions (RFC 9420 §11.2.4, type=0x0004).
@@ -149,22 +165,20 @@ func ExternalCommit(
 
 	// Build leaf node using raw signature key bytes (works for both Ed25519 and P-256).
 	sigPubKeyRaw := sigPubKey.AsSlice()
-	// RFC 9420 §7.2: the credential type of the leaf MUST be listed in capabilities.credentials.
-	credTypes := []uint16{0x0001} // BasicCredential
-	if credential != nil && credential.CredentialType != credentials.BasicCredential {
-		credTypes = append(credTypes, uint16(credential.CredentialType))
+	// RFC 9420 §7.2, §7.3: the capabilities of the leaf list its own credential type and meet what the
+	// members and the group require, or no member would accept the Commit. treeDiff holds the members
+	// that remain after the Remove of the prior leaf.
+	leafCaps, err := externalJoinerCapabilities(cs, credential, treeDiff, groupInfo.GroupContext.Extensions)
+	if err != nil {
+		return nil, nil, err
 	}
 	ownLeafData := &treesync.LeafNodeData{
 		EncryptionKey:   leafPrivKey.PublicKey().Bytes(),
 		SignatureKeyRaw: sigPubKeyRaw,
 		Credential:      credential,
-		Capabilities: &treesync.LeafNodeCapabilities{
-			ProtocolVersions: []uint16{0x0001}, // MLS 1.0
-			CipherSuites:     []uint16{uint16(cs)},
-			Credentials:      credTypes,
-		},
-		Lifetime:       nil, // source=commit: Lifetime not included in TBS (RFC §7.2)
-		LeafNodeSource: 3,   // commit
+		Capabilities:    leafCaps,
+		Lifetime:        nil, // source=commit: Lifetime not included in TBS (RFC §7.2)
+		LeafNodeSource:  3,   // commit
 	}
 	// For ECDSA (P-256), also populate the typed key field.
 	if cs.SignatureScheme() == ciphersuite.ECDSA_SECP256R1_SHA256 {
@@ -476,4 +490,83 @@ func ExternalCommit(
 	}
 
 	return group, stagedCommit, nil
+}
+
+// externalJoinerCapabilities builds the capabilities of the LeafNode of an external joiner. They list the
+// group cipher suite, MLS 1.0, the joiner's credential type and the credential types of the other members
+// (RFC 9420 §7.3), and the extension, proposal and credential types that the group requires (§11.1) as
+// long as this library supports them. It refuses a group that the joiner cannot meet, or whose members do
+// not support the joiner's credential type, so that the joiner does not produce a Commit that no member
+// accepts. tree holds the members that remain after the Commit.
+func externalJoinerCapabilities(
+	cs ciphersuite.CipherSuite,
+	credential *credentials.Credential,
+	tree *treesync.RatchetTree,
+	groupExtensions []Extension,
+) (*treesync.LeafNodeCapabilities, error) {
+	ownType := credentials.BasicCredential
+	if credential != nil {
+		ownType = credential.CredentialType
+	}
+	caps := &treesync.LeafNodeCapabilities{
+		ProtocolVersions: []uint16{0x0001}, // MLS 1.0
+		CipherSuites:     []uint16{uint16(cs)},
+		Credentials:      []uint16{uint16(credentials.BasicCredential)},
+	}
+	addCredentialType := func(ct credentials.CredentialType) error {
+		if ct != credentials.BasicCredential && ct != credentials.X509Credential {
+			return fmt.Errorf("credential type 0x%04x is not supported by this library: %w", uint16(ct), ErrRequiredExtensionMissing)
+		}
+		if !slices.Contains(caps.Credentials, uint16(ct)) {
+			caps.Credentials = append(caps.Credentials, uint16(ct))
+		}
+		return nil
+	}
+	if err := addCredentialType(ownType); err != nil {
+		return nil, fmt.Errorf("joiner credential type: %w", err)
+	}
+	for i, node := range tree.Nodes {
+		if node.State != treesync.NodeStatePresent || !treesync.IsLeaf(treesync.NodeIndex(i)) ||
+			node.LeafData == nil || node.LeafData.Credential == nil {
+			continue
+		}
+		if err := addCredentialType(node.LeafData.Credential.CredentialType); err != nil {
+			return nil, fmt.Errorf("member at leaf %d: %w", i/2, err)
+		}
+	}
+
+	var required *mlsext.RequiredCapabilitiesExtension
+	for _, ext := range groupExtensions {
+		if ext.Type != mlsext.ExtensionTypeRequiredCapabilities {
+			continue
+		}
+		var err error
+		if required, err = mlsext.UnmarshalRequiredCapabilities(ext.Data); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrGroupInfoUnmarshal, err)
+		}
+	}
+	if required != nil {
+		for _, et := range required.Extensions {
+			if !slices.Contains(keypackages.SupportedExtensionTypes(), uint16(et)) {
+				return nil, fmt.Errorf("group requires extension type 0x%04x, which this library does not support: %w", uint16(et), ErrRequiredExtensionMissing)
+			}
+			caps.Extensions = append(caps.Extensions, uint16(et))
+		}
+		for _, pt := range required.Proposals {
+			if pt < uint16(ProposalTypeAdd) || pt > uint16(ProposalTypeGroupContextExtensions) {
+				return nil, fmt.Errorf("group requires proposal type 0x%04x, which this library does not support: %w", pt, ErrRequiredExtensionMissing)
+			}
+			caps.Proposals = append(caps.Proposals, pt)
+		}
+		for _, ct := range required.Credentials {
+			if err := addCredentialType(ct); err != nil {
+				return nil, fmt.Errorf("group requires credential type: %w", err)
+			}
+		}
+	}
+
+	if err := validateCredentialTypeSupportedInTree(tree, ownType, nil); err != nil {
+		return nil, err
+	}
+	return caps, nil
 }

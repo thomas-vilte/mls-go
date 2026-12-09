@@ -1635,6 +1635,27 @@ func (g *Group) ProcessReceivedCommit(
 	})
 }
 
+// validateExternalCommitLeafCapabilities applies the group compatibility checks to a structurally
+// valid joiner's leaf (RFC 9420 §7.3, §12.4.3.2). The tree includes the joiner at joinerIdx.
+func (pf *ProposalFilter) validateExternalCommitLeafCapabilities(
+	tree *treesync.RatchetTree,
+	leaf *treesync.LeafNodeData,
+	joinerIdx treesync.LeafIndex,
+	proposals []*Proposal,
+) error {
+	requiredCaps, err := pf.requiredCapabilitiesAfter(proposals)
+	if err != nil {
+		return err
+	}
+	if err := validateCapabilitiesCompatible(pf.cipherSuite, leaf.Capabilities, requiredCaps); err != nil {
+		return err
+	}
+	if err := validateCredentialTypeSupportedInTree(tree, leaf.Credential.CredentialType, &joinerIdx); err != nil {
+		return err
+	}
+	return validateCredentialsInUseSupported(tree, leaf.Capabilities, map[treesync.LeafIndex]bool{joinerIdx: true})
+}
+
 // processReceivedCommit is ProcessReceivedCommit without the rollback. It changes g in place and
 // must only be called through atomicCommit.
 func (g *Group) processReceivedCommit(
@@ -1883,6 +1904,9 @@ func (g *Group) processReceivedCommit(
 			uint32(extLeafIdx),
 		); err != nil {
 			return fmt.Errorf("%w: invalid external commit leaf node: %w", ErrInvalidProposal, err)
+		}
+		if err := pf.validateExternalCommitLeafCapabilities(treeAfterProposals, commit.Path.LeafNode, extLeafIdx, proposals); err != nil {
+			return fmt.Errorf("invalid external commit leaf node: %w", err)
 		}
 		treeAfterProposals = treeAfterProposals.ExpandToPowerOf2()
 		senderLeafIdx = extLeafIdx

@@ -1021,10 +1021,8 @@ func joinFromWelcome(
 	// chooses to advertise — not what the library can process. Decoupling these lets
 	// protocol-specific clients (e.g., Discord DAVE) keep minimal capabilities while still
 	// benefiting from proper join-time extension validation.
-	for _, ext := range groupContext.Extensions {
-		if !slices.Contains(keypackages.SupportedExtensionTypes(), uint16(ext.Type)) {
-			return nil, fmt.Errorf("joiner does not support GroupContext extension type 0x%04x (RFC §13.4): %w", uint16(ext.Type), ErrRequiredExtensionMissing)
-		}
+	if err := checkJoinerSupportsGroupContextExtensions(groupContext.Extensions); err != nil {
+		return nil, err
 	}
 
 	// Advance key schedule from joiner_secret provided by Welcome.
@@ -1227,6 +1225,17 @@ func verifyGroupInfoSignature(groupInfo *Info, tree *treesync.RatchetTree) error
 	sig := ciphersuite.NewSignature(groupInfo.Signature)
 	if err := ciphersuite.VerifyWithLabel(pubKey, "GroupInfoTBS", groupInfo.MarshalTBS(), sig); err != nil {
 		return &ErrInvalidSignature{Context: "group info", Err: err}
+	}
+	return nil
+}
+
+// checkJoinerSupportsGroupContextExtensions checks that every extension of a GroupContext is of a type
+// that this library processes (RFC 9420 §13.4), as a joiner by Welcome or by external commit must.
+func checkJoinerSupportsGroupContextExtensions(exts []Extension) error {
+	for _, ext := range exts {
+		if !slices.Contains(keypackages.SupportedExtensionTypes(), uint16(ext.Type)) {
+			return fmt.Errorf("joiner does not support GroupContext extension type 0x%04x (RFC §13.4): %w", uint16(ext.Type), ErrRequiredExtensionMissing)
+		}
 	}
 	return nil
 }
