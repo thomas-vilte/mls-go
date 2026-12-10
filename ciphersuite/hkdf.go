@@ -80,8 +80,11 @@ func (h *HKDF) Extract(salt, ikm []byte) []byte {
 //
 // Returns:
 //   - OKM: Output Keying Material
-//   - error: if length is too large (> 255 * HashLen per RFC 5869 §2.3)
+//   - error: if length is negative or too large (> 255 * HashLen per RFC 5869 §2.3)
 func (h *HKDF) Expand(prk, info []byte, length int) ([]byte, error) {
+	if length < 0 {
+		return nil, fmt.Errorf("hkdf: negative output length %d", length)
+	}
 	maxLen := 255 * h.hashNew().Size()
 	if length > maxLen {
 		return nil, fmt.Errorf("hkdf: output length too large: %d (max %d)", length, maxLen)

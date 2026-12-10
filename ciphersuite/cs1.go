@@ -161,30 +161,16 @@ func GenerateX25519KeyPair() (publicKey, privateKey []byte, err error) {
 	return pub.Bytes(), priv.Bytes(), nil
 }
 
-// DeriveKeyPairX25519 derives an X25519 key pair from IKM using HKDF.
-//
-// Implements RFC 9180 §4.1 DeriveKeyPair:
-//  1. PRK = HKDF.Extract(salt="", ikm)
-//  2. seed = HKDF.Expand(PRK, "DKEM X25519", 32)
-//  3. sk = seed as X25519 private key
-//  4. pk = sk.PublicKey()
+// DeriveKeyPairX25519 derives an X25519 key pair from IKM with DeriveKeyPair of DHKEM(X25519, HKDF-SHA256)
+// (RFC 9180 §7.1.3): sk = LabeledExpand(LabeledExtract("", "dkp_prk", ikm), "sk", "", 32) with suite_id
+// "KEM" || I2OSP(0x0020, 2). It is DeriveKeyPair(MLS128DHKEMX25519, ikm) in encoded form. Earlier versions
+// used a plain HKDF with the info "DKEM X25519" and did not match RFC 9180.
 func DeriveKeyPairX25519(ikm []byte) (pubKey, privKey []byte, err error) {
-	hkdf := NewHKDF()
-	prk := hkdf.Extract(nil, ikm)
-
-	// Expand to get 32-byte seed for X25519
-	seed, err := hkdf.Expand(prk, []byte("DKEM X25519"), 32)
-	if err != nil {
-		return nil, nil, fmt.Errorf("HKDF expand: %w", err)
-	}
-
-	priv, err := ecdh.X25519().NewPrivateKey(seed)
+	priv, err := DeriveKeyPair(MLS128DHKEMX25519, ikm)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	pub := priv.PublicKey()
-	return pub.Bytes(), priv.Bytes(), nil
+	return priv.PublicKey().Bytes(), priv.Bytes(), nil
 }
 
 // EncapToBytes performs HPKE encapsulation per RFC 9420 §5.1.3 and RFC 9180 §4.1.
