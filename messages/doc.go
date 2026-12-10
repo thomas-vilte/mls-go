@@ -16,7 +16,7 @@
 //	├─────────────────────────────────────────────────────────────────┤
 //	│  cipher_suite (uint16)        - Cipher suite for the group      │
 //	│  secrets<V>                   - Encrypted secrets per member    │
-//	│    ├─ key_package_hash<V>     - Hash of member's KeyPackage     │
+//	│    ├─ new_member<V>           - KeyPackageRef of new member     │
 //	│    ├─ kem_output<V>           - HPKE encapsulated key           │
 //	│    └─ ciphertext<V>           - Encrypted group secrets         │
 //	│  encrypted_group_info<V>      - Encrypted GroupInfo object      │
@@ -122,14 +122,16 @@
 // The confirmation_key is derived from the epoch_secret using HKDF-Expand-Label
 // with the label "confirm".
 //
-// # KeyPackage Hash References
+// # KeyPackage References
 //
-// KeyPackages are referenced in Welcome messages using their hash:
+// Each EncryptedGroupSecrets entry in a Welcome contains the recipient's
+// KeyPackageRef (RFC 9420 §5.2).
 //
-//	key_package_hash = Hash(KeyPackage.Marshal())
+//	KeyPackageRef = RefHash("MLS 1.0 KeyPackage Reference", KeyPackage)
 //
-// This allows new members to identify which encrypted secrets in the Welcome
-// message are intended for them.
+// RefHash uses the hash of the KeyPackage's cipher suite. Pass the encoded
+// KeyPackage and its cipher suite to [KeyPackageRef], then use the resulting
+// reference with [Welcome.FindSecret] to find the encrypted secrets.
 //
 // # Security Considerations
 //
@@ -143,8 +145,7 @@
 //   - Confirmation tags MUST be verified to ensure the GroupInfo was
 //     correctly generated and the epoch is valid.
 //
-//   - KeyPackage hashes MUST be computed over the full serialized KeyPackage
-//     to ensure unique identification.
+//   - KeyPackage references MUST cover the full serialized KeyPackage.
 //
 // # Usage Examples
 //
@@ -152,7 +153,7 @@
 //
 //	secrets := []messages.EncryptedGroupSecrets{
 //	    {
-//	        KeyPackageHash: keyPackageHash,
+//	        KeyPackageHash: keyPackageRef,
 //	        EncryptedKey:   kemOutput,
 //	        Ciphertext:     encryptedSecrets,
 //	    },
@@ -166,7 +167,8 @@
 //	if err != nil {
 //	    return err
 //	}
-//	secret := welcome.FindSecret(myKeyPackageHash)
+//	myKeyPackageRef := messages.KeyPackageRef(myKeyPackageBytes, myCipherSuite)
+//	secret := welcome.FindSecret(myKeyPackageRef)
 //	if secret == nil {
 //	    return errors.New("no secrets for me")
 //	}
@@ -200,7 +202,7 @@
 //   - §2.1.2: Variable-Size Vector Length Headers
 //   - §8.1: Group Context
 //   - §8.2: Transcript Hashes and Confirmation Tags
-//   - §10.1: KeyPackage Hash References
+//   - §5.2: KeyPackage References
 //   - §12.4.3: GroupInfo
 //   - §12.4.3.1: Welcome Messages
 //   - RFC 8446: TLS 1.3 Presentation Language
