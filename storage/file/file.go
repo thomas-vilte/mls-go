@@ -2,6 +2,7 @@ package file
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -85,7 +86,7 @@ func (s *Store) LoadGroupState(ctx context.Context, groupID *group.ID) ([]byte, 
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	data, err := os.ReadFile(path) //nolint:gosec // path is constructed from the library's own directory, not user input
+	data, err := readWithLegacy(path, s.legacyPath(groupID, ".bin"))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrGroupStateNotFound
@@ -106,8 +107,13 @@ func (s *Store) DeleteGroupState(ctx context.Context, groupID *group.ID) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("deleting group state: %w", err)
+	for _, p := range []string{path, s.legacyPath(groupID, ".bin")} {
+		if p == "" {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("deleting group state: %w", err)
+		}
 	}
 	return syncDir(filepath.Dir(path))
 }
@@ -173,7 +179,7 @@ func (s *Store) LoadLeafEncryptionKey(ctx context.Context, groupID *group.ID, le
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	data, err := os.ReadFile(path) //nolint:gosec // path is constructed from the library's own directory, not user input
+	data, err := readWithLegacy(path, s.legacyPath(groupID, fmt.Sprintf(".leaf.%d.bin", uint32(leafIndex))))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrLeafKeyNotFound
@@ -201,9 +207,12 @@ func (s *Store) DeleteLeafEncryptionKeys(ctx context.Context, groupID *group.ID)
 	if err != nil {
 		return fmt.Errorf("listing store directory: %w", err)
 	}
-	prefix := key + ".leaf."
+	prefixes := []string{key + ".leaf."}
+	if legacy := legacyGroupKey(groupID); legacy != "" {
+		prefixes = append(prefixes, legacy+".leaf.")
+	}
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), prefix) {
+		if !hasAnyPrefix(entry.Name(), prefixes) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(s.dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -229,11 +238,61 @@ func (s *Store) leafKeyPath(groupID *group.ID, leafIndex group.LeafNodeIndex) (s
 	return filepath.Join(s.dir, fmt.Sprintf("%s.leaf.%d.bin", key, uint32(leafIndex))), nil
 }
 
+// maxHexGroupIDLen is the longest group ID whose file names use its hex encoding. The longest name is a
+// temporary leaf key file, hex(id) + ".leaf.4294967295.bin.tmp-" + 10 digits, which must fit in the 255
+// bytes of a file name. group_id is opaque<V> (RFC 9420 §8.1), so longer IDs use a hash.
+const maxHexGroupIDLen = 110
+
+// groupKey returns the file name prefix of a group: hex(group_id), or "h-" + hex(SHA-256(group_id)) for a
+// group ID longer than maxHexGroupIDLen. The "h-" prefix is not hex, so the two forms never collide.
 func groupKey(groupID *group.ID) (string, error) {
 	if groupID == nil {
 		return "", ErrNilGroupID
 	}
-	return hex.EncodeToString(groupID.AsSlice()), nil
+	id := groupID.AsSlice()
+	if len(id) > maxHexGroupIDLen {
+		sum := sha256.Sum256(id)
+		return "h-" + hex.EncodeToString(sum[:]), nil
+	}
+	return hex.EncodeToString(id), nil
+}
+
+// legacyGroupKey returns the hex prefix that earlier versions used for a group ID longer than
+// maxHexGroupIDLen, whose files may still be on disk, or "" when groupKey already returns it.
+func legacyGroupKey(groupID *group.ID) string {
+	if groupID == nil || len(groupID.AsSlice()) <= maxHexGroupIDLen {
+		return ""
+	}
+	return hex.EncodeToString(groupID.AsSlice())
+}
+
+// legacyPath returns the path that earlier versions used for the file with suffix of a long group ID, or ""
+// when there is none. Earlier versions wrote the file through a temporary name, name + ".tmp-" + a random
+// number of 1 to 10 digits, so the file can exist whenever that name fits in 255 bytes with one digit.
+func (s *Store) legacyPath(groupID *group.ID, suffix string) string {
+	key := legacyGroupKey(groupID)
+	if key == "" || len(key)+len(suffix)+len(".tmp-")+1 > 255 {
+		return ""
+	}
+	return filepath.Join(s.dir, key+suffix)
+}
+
+// readWithLegacy reads path or, when it does not exist, legacy (if not "").
+func readWithLegacy(path, legacy string) ([]byte, error) {
+	data, err := os.ReadFile(path) //nolint:gosec // path is constructed from the library's own directory, not user input
+	if err != nil && legacy != "" && errors.Is(err, os.ErrNotExist) {
+		data, err = os.ReadFile(legacy) //nolint:gosec // path is constructed from the library's own directory, not user input
+	}
+	return data, err
+}
+
+func hasAnyPrefix(name string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeFileAtomic(path string, data []byte) error {
@@ -267,16 +326,4 @@ func writeFileAtomic(path string, data []byte) error {
 	}
 	cleanup = false
 	return syncDir(filepath.Dir(path))
-}
-
-func syncDir(dir string) error {
-	f, err := os.Open(dir) //nolint:gosec // dir is constructed from the library's own base directory, not user input
-	if err != nil {
-		return fmt.Errorf("opening directory for sync: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("syncing directory: %w", err)
-	}
-	return nil
 }
