@@ -56,6 +56,24 @@ type sseEvent struct {
 type dsClient struct {
 	baseURL string
 	http    *http.Client
+	// stream is the client for the event stream. It has no Timeout: http.Client.Timeout also bounds reading
+	// the response body, so it would end the stream. The request context bounds it instead.
+	stream *http.Client
+}
+
+// reconnectDelay is the first wait before consumeEvents opens the event stream again; it doubles up to
+// maxReconnectDelay while the stream keeps failing.
+var (
+	reconnectDelay    = time.Second
+	maxReconnectDelay = 30 * time.Second
+)
+
+// requestTimeout bounds each request to the DS other than the event stream.
+var requestTimeout = 20 * time.Second
+
+// newDSClient returns a client for the DS at baseURL.
+func newDSClient(baseURL string) *dsClient {
+	return &dsClient{baseURL: strings.TrimRight(baseURL, "/"), http: &http.Client{Timeout: requestTimeout}, stream: &http.Client{}}
 }
 
 func (d *dsClient) postJSON(ctx context.Context, path string, reqBody, respBody any) error {
@@ -116,7 +134,7 @@ func main() {
 	user := flag.Arg(0)
 
 	ctx := context.Background()
-	ds := &dsClient{baseURL: strings.TrimRight(*serverURL, "/"), http: &http.Client{Timeout: 20 * time.Second}}
+	ds := newDSClient(*serverURL)
 	mlsClient, err := mls.NewClient([]byte(user), ciphersuite.MLS128DHKEMP256)
 	if err != nil {
 		log.Fatalf("creating MLS client: %v", err)
@@ -197,16 +215,42 @@ func bootstrapGroup(ctx context.Context, ds *dsClient, client *mls.Client, group
 	}
 }
 
+// consumeEvents reads the group's event stream until ctx ends. When the stream ends or fails, it connects
+// again after a growing delay; events sent while it is disconnected are not replayed by the DS.
 func (s *runtimeState) consumeEvents(ctx context.Context) {
+	s.consumeEventsWith(ctx, s.handleEvent)
+}
+
+func (s *runtimeState) consumeEventsWith(ctx context.Context, handle func(sseEvent)) {
+	delay := reconnectDelay
+	for {
+		connected, err := s.streamEvents(ctx, handle)
+		if ctx.Err() != nil {
+			return
+		}
+		if connected {
+			delay = reconnectDelay
+		}
+		log.Printf("events stream ended (%v), reconnecting in %s", err, delay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(2*delay, maxReconnectDelay)
+	}
+}
+
+// streamEvents opens the event stream once and passes each event to handle until the stream ends. connected
+// reports whether the DS accepted the stream.
+func (s *runtimeState) streamEvents(ctx context.Context, handle func(sseEvent)) (connected bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/groups/%s/events", s.ds.baseURL, s.groupIDText), http.NoBody)
 	if err != nil {
-		log.Printf("events request build failed: %v", err)
-		return
+		return false, err
 	}
-	resp, err := s.ds.http.Do(req)
+	resp, err := s.ds.stream.Do(req)
 	if err != nil {
-		log.Printf("events stream failed: %v", err)
-		return
+		return false, err
 	}
 	defer func() {
 		_ = resp.Body.Close()
@@ -214,8 +258,7 @@ func (s *runtimeState) consumeEvents(ctx context.Context) {
 
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		log.Printf("events stream failed: %s: %s", resp.Status, strings.TrimSpace(string(b)))
-		return
+		return false, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -230,15 +273,21 @@ func (s *runtimeState) consumeEvents(ctx context.Context) {
 			log.Printf("invalid SSE event: %v", err)
 			continue
 		}
-		if event.Sender == s.user {
-			continue
-		}
-		if err := s.handleIncomingMLSMessage(context.Background(), event.Message); err != nil {
-			log.Printf("processing incoming message failed: %v", err)
-		}
+		handle(event)
 	}
 	if err := scanner.Err(); err != nil {
-		log.Printf("events scanner error: %v", err)
+		return true, err
+	}
+	return true, io.EOF
+}
+
+// handleEvent processes one event of the stream. The member's own messages are skipped.
+func (s *runtimeState) handleEvent(event sseEvent) {
+	if event.Sender == s.user {
+		return
+	}
+	if err := s.handleIncomingMLSMessage(context.Background(), event.Message); err != nil {
+		log.Printf("processing incoming message failed: %v", err)
 	}
 }
 
