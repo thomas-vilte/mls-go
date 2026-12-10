@@ -568,6 +568,40 @@ func (g *Group) ValidateRestoredState() error {
 		return fmt.Errorf("validating restored state: own leaf %d is not active: %w", g.ownLeafIndex, ErrInvalidGroupState)
 	}
 
+	// The secret tree has one leaf per leaf of the ratchet tree (RFC 9420 §9). A different count derives
+	// other keys than the rest of the group.
+	if g.secretTree.LeafCount() != g.ratchetTree.NumLeaves {
+		return fmt.Errorf("validating restored state: secret tree has %d leaves, ratchet tree %d: %w", g.secretTree.LeafCount(), g.ratchetTree.NumLeaves, ErrInvalidGroupState)
+	}
+	// Every member sits at its own index, and an active member's leaf is in the tree. A removed member may
+	// stay in the map, marked inactive, after the tree was truncated.
+	for idx, m := range g.members {
+		if m == nil || m.LeafIndex != idx {
+			return fmt.Errorf("validating restored state: member entry %d does not match its leaf index: %w", idx, ErrInvalidGroupState)
+		}
+		if !m.Active {
+			continue
+		}
+		if uint32(idx) >= g.ratchetTree.NumLeaves {
+			return fmt.Errorf("validating restored state: member %d out of bounds for tree with %d leaves: %w", idx, g.ratchetTree.NumLeaves, ErrInvalidGroupState)
+		}
+		if leaf := g.ratchetTree.GetLeaf(treesync.LeafIndex(idx)); leaf == nil || leaf.State != treesync.NodeStatePresent {
+			return fmt.Errorf("validating restored state: member %d has no leaf in the tree: %w", idx, ErrInvalidGroupState)
+		}
+	}
+	// The own leaf's HPKE private key belongs to the encryption_key of the own leaf; with another key the
+	// member cannot decrypt the path secrets sent to it (RFC 9420 §12.4.2).
+	if len(g.myLeafEncryptionKey) > 0 {
+		curve := g.cipherSuite.Curve()
+		if curve == nil {
+			return fmt.Errorf("validating restored state: unsupported cipher suite: %w", ErrInvalidGroupState)
+		}
+		priv, err := curve.NewPrivateKey(g.myLeafEncryptionKey)
+		if err != nil || !bytes.Equal(priv.PublicKey().Bytes(), ownLeaf.LeafData.EncryptionKey) {
+			return fmt.Errorf("validating restored state: own leaf encryption key does not match the own leaf: %w", ErrInvalidGroupState)
+		}
+	}
+
 	computedTreeHash := g.ratchetTree.TreeHash()
 	// TreeHash is a public integrity value from GroupContext, not secret material.
 	if !bytes.Equal(computedTreeHash, g.groupContext.TreeHash) {

@@ -1114,6 +1114,20 @@ func Unmarshal(data []byte, cs ciphersuite.CipherSuite) (*Tree, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The same checks as UnmarshalFull: the whole input is one tree, with at least one leaf and a secret
+	// that this package could have produced.
+	if r.Remaining() != 0 {
+		return nil, fmt.Errorf("secret tree: %d trailing bytes", r.Remaining())
+	}
+	if leafCount == 0 {
+		return nil, fmt.Errorf("secret tree leaf_count must be > 0")
+	}
+	if err := checkRestoredSecret("encryption_secret", encSecretBytes, cs); err != nil {
+		return nil, err
+	}
+	if allZero(encSecretBytes) {
+		return nil, fmt.Errorf("secret tree encryption_secret is all zeros")
+	}
 
 	return &Tree{
 		cs:                 cs,
