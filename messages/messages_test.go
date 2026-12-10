@@ -223,20 +223,21 @@ func TestDecryptGroupInfo_WrongKey(t *testing.T) {
 }
 
 // ============================================================================
-// HashKeyPackage — RFC 9420 §10.5
+// KeyPackageRef — RFC 9420 §5.2
 // ============================================================================
 
-func TestHashKeyPackage_DeterministicAndUnique(t *testing.T) {
+func TestKeyPackageRef_DeterministicAndUnique(t *testing.T) {
+	cs := ciphersuite.MLS128DHKEMP256
 	data := []byte("some serialized KeyPackage bytes")
-	h1 := messages.HashKeyPackage(data)
-	h2 := messages.HashKeyPackage(data)
+	h1 := messages.KeyPackageRef(data, cs)
+	h2 := messages.KeyPackageRef(data, cs)
 	if !bytes.Equal(h1, h2) {
-		t.Error("HashKeyPackage is not deterministic")
+		t.Error("KeyPackageRef is not deterministic")
 	}
 	if len(h1) != 32 {
 		t.Errorf("hash len = %d, want 32", len(h1))
 	}
-	if bytes.Equal(h1, messages.HashKeyPackage([]byte("other"))) {
+	if bytes.Equal(h1, messages.KeyPackageRef([]byte("other"), cs)) {
 		t.Error("different inputs produced the same hash")
 	}
 }

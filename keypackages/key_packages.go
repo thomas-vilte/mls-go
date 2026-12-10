@@ -7,7 +7,6 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -458,11 +457,16 @@ func (c *Capabilities) Marshal(buf *tls.Writer) {
 	buf.WriteVLBytes(credBuf.Bytes())
 }
 
-// Hash computes the KeyPackage hash reference used in Welcome messages (RFC 9420 §10.1).
+// Hash computes the KeyPackageRef that Welcome messages use to identify the KeyPackage (RFC 9420 §5.2):
+// RefHash("MLS 1.0 KeyPackage Reference", KeyPackage) with the hash of the KeyPackage's cipher suite. It
+// returns nil when that cipher suite is not supported. Earlier versions returned a plain SHA-256 of the
+// encoding.
 func (kp *KeyPackage) Hash() []byte {
-	data := kp.Marshal()
-	hash := sha256.Sum256(data)
-	return hash[:]
+	hashFn := kp.CipherSuite.HashFunction()
+	if hashFn == nil {
+		return nil
+	}
+	return ciphersuite.MakeKeyPackageRef(kp.Marshal(), hashFn).AsSlice()
 }
 
 // unmarshalExtensionList parses an Extensions<V> vector (RFC 9420 §7.2 and §13.4): a sequence of

@@ -3,7 +3,6 @@ package messages
 import (
 	"bytes"
 	"crypto/hmac"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"hash"
@@ -37,15 +36,14 @@ type Welcome struct {
 // as defined in RFC 9420 §12.4.3.1.
 //
 // Each new member receives their own encrypted secrets in the Welcome message.
-// The key_package_hash identifies which KeyPackage this secret is for.
+// The new_member reference identifies the recipient's KeyPackage.
 //
 //	struct {
-//	    opaque key_package_hash<V>;
-//	    opaque kem_output<V>;
-//	    opaque ciphertext<V>;
+//	    KeyPackageRef new_member;
+//	    HPKECiphertext encrypted_group_secrets;
 //	} EncryptedGroupSecrets;
 type EncryptedGroupSecrets struct {
-	KeyPackageHash []byte // Hash reference of the member's KeyPackage (RFC 9420 §10.1)
+	KeyPackageHash []byte // KeyPackageRef of the member's KeyPackage (RFC 9420 §5.2)
 	EncryptedKey   []byte // HPKE encapsulated key (kem_output from RFC 9180)
 	Ciphertext     []byte // Encrypted group secrets (AES-GCM ciphertext)
 }
@@ -168,7 +166,8 @@ func unmarshalEncryptedGroupSecrets(data []byte) ([]EncryptedGroupSecrets, error
 	return secrets, nil
 }
 
-// FindSecret returns the encrypted secrets for the given KeyPackage hash (RFC 9420 §10.1), or nil if not found.
+// FindSecret returns the encrypted secrets for the given KeyPackageRef (RFC 9420 §5.2, see KeyPackageRef), or
+// nil if not found.
 func (w *Welcome) FindSecret(keyPackageHash []byte) *EncryptedGroupSecrets {
 	for i := range w.Secrets {
 		// KeyPackageHash is a public Welcome lookup key, not secret material.
@@ -401,16 +400,31 @@ func VerifyConfirmationTag(h func() hash.Hash, confirmationKey, confirmedTranscr
 	return hmac.Equal(computedTag, expectedTag)
 }
 
-// HashKeyPackage computes the hash reference of a KeyPackage as specified in
-// RFC 9420 §10.1 (KeyPackage Hash Reference).
+// KeyPackageRef computes the reference of an encoded KeyPackage as specified in RFC 9420 §5.2, with the
+// hash of the cipher suite cs:
 //
-// The hash is computed using SHA-256 over the serialized KeyPackage:
+//	KeyPackageRef = RefHash("MLS 1.0 KeyPackage Reference", KeyPackage)
 //
-//	key_package_hash = Hash(KeyPackage.Marshal())
+// Welcome messages use it to identify which KeyPackage each EncryptedGroupSecrets entry is intended for
+// (RFC 9420 §12.4.3.1). It returns nil when cs is not supported.
+func KeyPackageRef(keyPackageBytes []byte, cs ciphersuite.CipherSuite) []byte {
+	hashFn := cs.HashFunction()
+	if hashFn == nil {
+		return nil
+	}
+	return ciphersuite.MakeKeyPackageRef(keyPackageBytes, hashFn).AsSlice()
+}
+
+// HashKeyPackage returns the KeyPackageRef (RFC 9420 §5.2) of an encoded KeyPackage, with the hash of the
+// cipher suite that the encoding names (the cipher_suite field after the 2-byte version). It returns nil when
+// the bytes are too short or name a cipher suite that is not supported. Earlier versions returned a plain
+// SHA-256 of the bytes, which never matches the entries of a Welcome.
 //
-// This hash is used in Welcome messages to identify which KeyPackage each
-// EncryptedGroupSecrets entry is intended for (RFC 9420 §12.4.3.1).
+// Deprecated: use KeyPackageRef, which takes the cipher suite explicitly.
 func HashKeyPackage(keyPackageBytes []byte) []byte {
-	hashSum := sha256.Sum256(keyPackageBytes)
-	return hashSum[:]
+	if len(keyPackageBytes) < 4 {
+		return nil
+	}
+	cs := ciphersuite.CipherSuite(uint16(keyPackageBytes[2])<<8 | uint16(keyPackageBytes[3]))
+	return KeyPackageRef(keyPackageBytes, cs)
 }
