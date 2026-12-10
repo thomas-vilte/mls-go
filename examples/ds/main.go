@@ -15,6 +15,10 @@ import (
 
 var addr = flag.String("addr", ":8080", "HTTP server address")
 
+// sseHeartbeat is how often handleSSE writes an SSE comment to an idle stream, so that proxies and clients
+// see the connection alive.
+var sseHeartbeat = 15 * time.Second
+
 type deliveryService struct {
 	mu         sync.RWMutex
 	groups     map[string]*groupState
@@ -249,6 +253,9 @@ func (ds *deliveryService) handleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
+	// The server's WriteTimeout would end the stream; an event stream has no write deadline. The
+	// heartbeat below and the request context end it instead.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 
 	ch := make(chan sseEvent, 32)
 	ds.sseMu.Lock()
@@ -267,10 +274,17 @@ func (ds *deliveryService) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	flusher.Flush()
 
+	heartbeat := time.NewTicker(sseHeartbeat)
+	defer heartbeat.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-heartbeat.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
 		case event := <-ch:
 			payload, err := json.Marshal(event)
 			if err != nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -183,6 +184,15 @@ func (s *Server) SupportedCiphersuites(_ context.Context, _ *proto.SupportedCiph
 	}, nil
 }
 
+// toCipherSuite converts the uint32 cipher_suite of a request to a CipherSuite, which is a uint16 (RFC 9420
+// §17.1). A larger value is an InvalidArgument error instead of being truncated to another suite.
+func toCipherSuite(v uint32) (ciphersuite.CipherSuite, error) {
+	if v > math.MaxUint16 {
+		return 0, status.Errorf(codes.InvalidArgument, "cipher suite %d out of range", v)
+	}
+	return ciphersuite.CipherSuite(v), nil
+}
+
 // generateCredentialAndKeyPackage is a helper that validates the ciphersuite,
 // generates a credential and key package. Shared by CreateGroup and CreateKeyPackage.
 func generateCredentialAndKeyPackage(identity []byte, cs ciphersuite.CipherSuite) (*credentials.CredentialWithKey, *ciphersuite.SignaturePrivateKey, *keypackages.KeyPackage, *keypackages.KeyPackagePrivateKeys, error) {
@@ -205,7 +215,10 @@ func generateCredentialAndKeyPackage(identity []byte, cs ciphersuite.CipherSuite
 
 // CreateGroup creates a new group
 func (s *Server) CreateGroup(_ context.Context, req *proto.CreateGroupRequest) (*proto.CreateGroupResponse, error) {
-	cs := ciphersuite.CipherSuite(req.CipherSuite)
+	cs, err := toCipherSuite(req.CipherSuite)
+	if err != nil {
+		return nil, err
+	}
 	_, sigPrivKey, kp, privKeys, err := generateCredentialAndKeyPackage(req.Identity, cs)
 	if err != nil {
 		return nil, err
@@ -237,7 +250,10 @@ func (s *Server) CreateGroup(_ context.Context, req *proto.CreateGroupRequest) (
 
 // CreateKeyPackage generates a key package
 func (s *Server) CreateKeyPackage(_ context.Context, req *proto.CreateKeyPackageRequest) (*proto.CreateKeyPackageResponse, error) {
-	cs := ciphersuite.CipherSuite(req.CipherSuite)
+	cs, err := toCipherSuite(req.CipherSuite)
+	if err != nil {
+		return nil, err
+	}
 	_, _, kp, privKeys, err := generateCredentialAndKeyPackage(req.Identity, cs)
 	if err != nil {
 		return nil, err
@@ -1171,11 +1187,15 @@ func (s *Server) ReInitProposal(_ context.Context, req *proto.ReInitProposalRequ
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
 	g := gVal.(*group.Group)
+	reinitCS, err := toCipherSuite(req.CipherSuite)
+	if err != nil {
+		return nil, err
+	}
 
 	proposal := group.NewReInitProposal(
 		req.GroupId,
 		keypackages.MLS10,
-		keypackages.CipherSuite(req.CipherSuite),
+		reinitCS,
 		nil, // extensions: not provided by the proto
 	)
 
@@ -1739,7 +1759,10 @@ func (s *Server) NewMemberAddProposal(_ context.Context, req *proto.NewMemberAdd
 //
 // This matches the per-entry layout of the ExternalSenders extension (§12.1.8.1).
 func (s *Server) CreateExternalSigner(_ context.Context, req *proto.CreateExternalSignerRequest) (*proto.CreateExternalSignerResponse, error) {
-	cs := ciphersuite.CipherSuite(req.CipherSuite)
+	cs, err := toCipherSuite(req.CipherSuite)
+	if err != nil {
+		return nil, err
+	}
 	if !cs.IsSupported() {
 		return nil, status.Errorf(codes.InvalidArgument, "unsupported cipher suite: %d", req.CipherSuite)
 	}
@@ -1928,7 +1951,10 @@ func (s *Server) ExternalSignerProposal(_ context.Context, req *proto.ExternalSi
 				return nil, status.Errorf(codes.Internal, "generating reinit group ID: %v", e)
 			}
 		}
-		reinitCS := ciphersuite.CipherSuite(req.Description.CipherSuite)
+		reinitCS, csErr := toCipherSuite(req.Description.CipherSuite)
+		if csErr != nil {
+			return nil, csErr
+		}
 		if reinitCS == 0 {
 			reinitCS = cs
 		}
