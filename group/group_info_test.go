@@ -150,3 +150,43 @@ func TestGetGroupInfoWithOptions_OmitsOptionalExtensions(t *testing.T) {
 		t.Fatal("external_pub extension should be omitted")
 	}
 }
+
+// RFC 9420 §17.3: the GroupContext extensions stay in GroupInfo.group_context and are not
+// repeated in GroupInfo.extensions, which OpenMLS refuses for required_capabilities and
+// external_senders.
+func TestGetGroupInfo_GroupContextExtensionsStayInContext(t *testing.T) {
+	cred, _, err := credentials.GenerateCredentialWithKey([]byte("alice"))
+	if err != nil {
+		t.Fatalf("GenerateCredentialWithKey: %v", err)
+	}
+	kp, priv, err := keypackages.Generate(cred, keypackages.MLS128DHKEMX25519)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	contextExts := []Extension{
+		{Type: mlsext.ExtensionTypeRequiredCapabilities, Data: mlsext.NewRequiredCapabilities().Marshal()},
+		{Type: mlsext.ExtensionTypeExternalSenders, Data: mlsext.NewExternalSendersExtension().Marshal()},
+	}
+	gid, _ := NewGroupIDRandom()
+	g, err := NewGroup(gid, ciphersuite.MLS128DHKEMX25519, kp, priv, WithExtensions(contextExts))
+	if err != nil {
+		t.Fatalf("NewGroup: %v", err)
+	}
+
+	gi, err := g.GetGroupInfo(ciphersuite.NewSignaturePrivateKey(priv.SignatureKey))
+	if err != nil {
+		t.Fatalf("GetGroupInfo: %v", err)
+	}
+	got, err := UnmarshalGroupInfo(gi.Marshal())
+	if err != nil {
+		t.Fatalf("UnmarshalGroupInfo: %v", err)
+	}
+	for _, ext := range got.Extensions {
+		if ext.Type != mlsext.ExtensionTypeRatchetTree && ext.Type != mlsext.ExtensionTypeExternalPub {
+			t.Errorf("GroupInfo.extensions carries extension type %d, which belongs in the GroupContext", ext.Type)
+		}
+	}
+	if !sameExtensions(got.GroupContext.Extensions, contextExts) {
+		t.Errorf("GroupContext extensions = %v, want %v", got.GroupContext.Extensions, contextExts)
+	}
+}

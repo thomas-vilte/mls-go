@@ -3782,11 +3782,13 @@ func (g *Group) buildSignedGroupInfo(
 		return nil, fmt.Errorf("signer private key is nil")
 	}
 
-	extensions := cloneExtensions(g.groupContext.Extensions)
-
+	// RFC 9420 §17.3: GroupInfo.extensions only takes the extensions marked GI, such as
+	// ratchet_tree and external_pub. The GroupContext extensions (required_capabilities,
+	// external_senders, ...) are already in GroupInfo.group_context and are not repeated here;
+	// other implementations refuse a GroupInfo that carries them.
 	groupInfo := &Info{
 		GroupContext:    g.groupContext,
-		Extensions:      extensions,
+		Extensions:      []Extension{},
 		ConfirmationTag: g.confirmationTag,
 		Signer:          g.ownLeafIndex,
 		RatchetTree:     g.ratchetTree,
