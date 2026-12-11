@@ -1,11 +1,12 @@
 package group
 
 type groupConfig struct {
-	extensions          []Extension
-	paddingSize         int
-	pskStore            PSKStore
-	credentialValidator CredentialValidator
-	extensionHandlers   *ExtensionHandlerRegistry
+	extensions           []Extension
+	paddingSize          int
+	pskStore             PSKStore
+	credentialValidator  CredentialValidator
+	extensionHandlers    *ExtensionHandlerRegistry
+	externalResyncPolicy ExternalResyncPolicy
 }
 
 func cloneExtensions(exts []Extension) []Extension {
@@ -59,6 +60,15 @@ func WithExtensionHandler(h ExtensionHandler) GroupOption {
 			cfg.extensionHandlers = NewExtensionHandlerRegistry()
 		}
 		cfg.extensionHandlers.Register(h)
+	}
+}
+
+// WithExternalResyncPolicy sets the policy that decides whether an external commit may remove the member it
+// resyncs (RFC 9420 §12.4.3.2). See ExternalResyncPolicy. A group that NewGroup does not create takes the policy
+// with Group.SetExternalResyncPolicy.
+func WithExternalResyncPolicy(p ExternalResyncPolicy) GroupOption {
+	return func(cfg *groupConfig) {
+		cfg.externalResyncPolicy = p
 	}
 }
 

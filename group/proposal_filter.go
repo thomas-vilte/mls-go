@@ -29,6 +29,8 @@ type ProposalFilter struct {
 	// initialPSKUsage is the resumption PSK usage (reinit or branch) allowed because the list is the first
 	// Commit of a reinitialized group or of a branched subgroup (RFC 9420 §12.1.4). Zero allows neither.
 	initialPSKUsage schedule.ResumptionPSKUsage
+	// resyncPolicy is the group's ExternalResyncPolicy, consulted for the Remove of an external commit.
+	resyncPolicy ExternalResyncPolicy
 }
 
 // NewProposalFilter creates a new proposal filter.
@@ -718,16 +720,9 @@ func (pf *ProposalFilter) validateExternalCommitProposals(
 				return fmt.Errorf("external commit removes blank or missing leaf %d: %w",
 					p.Remove.Removed, ErrInvalidProposal)
 			}
-			if !sameCredentialIdentity(leaf.LeafData.Credential, joiner.Credential) {
-				return fmt.Errorf("external commit removes leaf %d of another participant: %w",
-					p.Remove.Removed, ErrInvalidProposal)
+			if err := pf.validateExternalResync(p.Remove.Removed, leaf.LeafData.Credential, joiner.Credential); err != nil {
+				return err
 			}
-			// The identity match above is the RFC 9420 §12.4.3.2 rule: the removed identifiers must be
-			// acceptable to the application. A member that resyncs as itself signs with a new key, so
-			// the key is not compared. A BasicCredential is only a name and is not bound to any key:
-			// with BasicCredential, any joiner that claims the name may remove that member. Applications
-			// that expose GroupInfo and use BasicCredential must restrict external removals with a
-			// credential validator or a proposal policy (see SECURITY.md).
 		case ProposalTypePreSharedKey:
 			if err := pf.validateSingleProposal(FilteredProposal{Proposal: p, Sender: pf.committer}, nil, nil); err != nil {
 				return err
@@ -749,6 +744,20 @@ func (pf *ProposalFilter) validateExternalCommitProposals(
 		return err
 	}
 	return pf.checkDuplicates(filtered)
+}
+
+// validateExternalResync checks the participant identity before consulting the application policy.
+func (pf *ProposalFilter) validateExternalResync(removed LeafNodeIndex, existing, joiner *credentials.Credential) error {
+	if !sameCredentialIdentity(existing, joiner) {
+		return fmt.Errorf("external commit removes leaf %d of another participant: %w", removed, ErrInvalidProposal)
+	}
+	if pf.resyncPolicy != nil {
+		if err := pf.resyncPolicy(existing, joiner); err != nil {
+			return fmt.Errorf("external commit removing leaf %d refused by the resync policy: %w: %w",
+				removed, ErrInvalidProposal, err)
+		}
+	}
+	return nil
 }
 
 // sameCredentialIdentity reports whether two leaf credentials identify the same participant.
