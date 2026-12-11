@@ -168,6 +168,46 @@ func TestClientJoinsOnlyAGroupContextItSupportsAndAccepts(t *testing.T) {
 	})
 }
 
+// TestClientExternalJoinUsesItsHandlers checks that ExternalJoin treats the GroupContext as JoinGroup does: a
+// Client with a handler for the extension type joins and the member accepts its Commit, one without a handler is
+// refused as RFC 9420 §13.4 requires, and one whose handler refuses the value is refused with the handler's error.
+func TestClientExternalJoinUsesItsHandlers(t *testing.T) {
+	ctx := context.Background()
+	alice := newHandlerTestClient(t, "alice")
+	join := func(t *testing.T, value string, joiner *Client) (gid, commit []byte, err error) {
+		t.Helper()
+		gid, err = createAppExtGroup(t, alice, value)
+		if err != nil {
+			t.Fatalf("CreateGroupWithExtensions: %v", err)
+		}
+		gi, err := alice.GroupInfo(ctx, gid)
+		if err != nil {
+			t.Fatalf("GroupInfo: %v", err)
+		}
+		_, commit, err = joiner.ExternalJoin(ctx, gi)
+		return gid, commit, err
+	}
+
+	t.Run("handler accepts the value", func(t *testing.T) {
+		gid, commit, err := join(t, "ok", newHandlerTestClient(t, "bob", WithExtensionHandler(clientAppExtHandler{})))
+		if err != nil {
+			t.Fatalf("ExternalJoin: %v", err)
+		}
+		if err := alice.ProcessCommit(ctx, gid, commit); err != nil {
+			t.Fatalf("member processing the external commit: %v", err)
+		}
+	})
+	t.Run("no handler for the type", func(t *testing.T) {
+		if _, _, err := join(t, "ok", newHandlerTestClient(t, "carol")); !errors.Is(err, ErrRequiredExtensionMissing) {
+			t.Fatalf("ExternalJoin: err = %v, want ErrRequiredExtensionMissing", err)
+		}
+	})
+	t.Run("handler refuses the value", func(t *testing.T) {
+		_, _, err := join(t, "forbidden", newHandlerTestClient(t, "dave", WithExtensionHandler(clientAppExtHandler{})))
+		assertClientExtensionRejected(t, "ExternalJoin", err)
+	})
+}
+
 // TestLateApplicationMessageDependsOnTheCacheStrategy checks the documented behavior of a message of a past epoch
 // that arrives after the commit that ended it: with CacheNone it fails with group.ErrUnknownEpoch, with
 // CacheAlways it is decrypted from the history kept in memory.

@@ -1,6 +1,8 @@
 package group
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -34,6 +36,9 @@ import (
 // supported (RFC 9420 §13.4). The group's required_capabilities must be supported by this library, and
 // the members must list the credential type of credential (§7.3, §11.1). The LeafNode lists the types
 // that the group requires and the credential types in use.
+//
+// ExternalCommit refuses a GroupContext extension of a type this library does not know. To join a group
+// with application extensions, use ExternalCommitWithOptions with WithJoinExtensionHandlers.
 func ExternalCommit(
 	groupInfo *Info,
 	cs ciphersuite.CipherSuite,
@@ -42,6 +47,37 @@ func ExternalCommit(
 	removePriorLeaf *LeafNodeIndex,
 	credential *credentials.Credential, // identity credential for the new leaf node
 ) (*Group, *StagedCommit, error) {
+	return ExternalCommitWithOptions(context.Background(), groupInfo, cs, sigPrivKey, sigPubKey, removePriorLeaf, credential)
+}
+
+// errJoinOptionNotForExternalCommit reports a JoinOption that only applies to a Welcome.
+var errJoinOptionNotForExternalCommit = errors.New(
+	"WithResumptionContext, WithIdentityEquivalence and WithExternalRatchetTree do not apply to an external commit")
+
+// ExternalCommitWithOptions is ExternalCommit with join options. WithJoinExtensionHandlers works as for a
+// Welcome: a GroupContext extension of a type with a handler counts as supported by the joiner (RFC 9420
+// §13.4), the handlers validate the GroupContext before the Commit is built, and the new group keeps them.
+// The joiner's LeafNode also lists those types in its capabilities, as the group's required_capabilities may
+// ask. The options that only apply to a Welcome return an error.
+func ExternalCommitWithOptions(
+	ctx context.Context,
+	groupInfo *Info,
+	cs ciphersuite.CipherSuite,
+	sigPrivKey *ciphersuite.SignaturePrivateKey,
+	sigPubKey *ciphersuite.SignaturePublicKey,
+	removePriorLeaf *LeafNodeIndex,
+	credential *credentials.Credential,
+	opts ...JoinOption,
+) (*Group, *StagedCommit, error) {
+	cfg := &joinConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(cfg)
+		}
+	}
+	if cfg.resolver != nil || cfg.equivalent != nil || cfg.ratchetTree != nil {
+		return nil, nil, errJoinOptionNotForExternalCommit
+	}
 	if groupInfo == nil || groupInfo.GroupContext == nil {
 		return nil, nil, fmt.Errorf("invalid group info")
 	}
@@ -63,8 +99,20 @@ func ExternalCommit(
 	if err := validateGroupContextExtensionPayloads(groupInfo.GroupContext.Extensions); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrGroupInfoUnmarshal, err)
 	}
-	if err := checkJoinerSupportsGroupContextExtensions(groupInfo.GroupContext.Extensions, nil); err != nil {
+	if err := checkJoinerSupportsGroupContextExtensions(groupInfo.GroupContext.Extensions, cfg); err != nil {
 		return nil, nil, err
+	}
+	// The handlers validate the GroupContext before the joiner builds a Commit for it. An external commit
+	// does not change the extensions, so the new epoch has the same ones.
+	var handlers *ExtensionHandlerRegistry
+	if len(cfg.extensionHandlers) > 0 {
+		handlers = NewExtensionHandlerRegistry()
+		for _, h := range cfg.extensionHandlers {
+			handlers.Register(h)
+		}
+		if err := handlers.ValidateAll(ctx, groupInfo.GroupContext); err != nil {
+			return nil, nil, fmt.Errorf("validating custom group context extensions: %w: %w", ErrExtensionRejected, err)
+		}
 	}
 
 	// Obtain external_pub from GroupInfo extensions (RFC 9420 §11.2.4, type=0x0004).
@@ -168,7 +216,7 @@ func ExternalCommit(
 	// RFC 9420 §7.2, §7.3: the capabilities of the leaf list its own credential type and meet what the
 	// members and the group require, or no member would accept the Commit. treeDiff holds the members
 	// that remain after the Remove of the prior leaf.
-	leafCaps, err := externalJoinerCapabilities(cs, credential, treeDiff, groupInfo.GroupContext.Extensions)
+	leafCaps, err := externalJoinerCapabilities(cs, credential, treeDiff, groupInfo.GroupContext.Extensions, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -463,6 +511,7 @@ func ExternalCommit(
 		cachedPsks:            make(map[string][]byte),
 		myLeafEncryptionKey:   leafPrivKey.Bytes(),
 		pathNodePrivKeys:      pathNodePrivKeys,
+		extensionHandlers:     handlers,
 	}
 
 	group.secretTree, err = secrettree.NewTree(epochSecrets.EncryptionSecret, treeDiff.NumLeaves, cs)
@@ -499,14 +548,16 @@ func ExternalCommit(
 // externalJoinerCapabilities builds the capabilities of the LeafNode of an external joiner. They list the
 // group cipher suite, MLS 1.0, the joiner's credential type and the credential types of the other members
 // (RFC 9420 §7.3), and the extension, proposal and credential types that the group requires (§11.1) as
-// long as this library supports them. It refuses a group that the joiner cannot meet, or whose members do
-// not support the joiner's credential type, so that the joiner does not produce a Commit that no member
-// accepts. tree holds the members that remain after the Commit.
+// long as this library supports them or, for an extension type, cfg has a handler for it. They also list the
+// GroupContext extension types that only a handler of cfg supports. It refuses a group that the joiner
+// cannot meet, or whose members do not support the joiner's credential type, so that the joiner does not
+// produce a Commit that no member accepts. tree holds the members that remain after the Commit.
 func externalJoinerCapabilities(
 	cs ciphersuite.CipherSuite,
 	credential *credentials.Credential,
 	tree *treesync.RatchetTree,
 	groupExtensions []Extension,
+	cfg *joinConfig,
 ) (*treesync.LeafNodeCapabilities, error) {
 	ownType := credentials.BasicCredential
 	if credential != nil {
@@ -549,12 +600,17 @@ func externalJoinerCapabilities(
 			return nil, fmt.Errorf("%w: %w", ErrGroupInfoUnmarshal, err)
 		}
 	}
+	addExtensionType := func(et mlsext.ExtensionType) {
+		if !slices.Contains(caps.Extensions, uint16(et)) {
+			caps.Extensions = append(caps.Extensions, uint16(et))
+		}
+	}
 	if required != nil {
 		for _, et := range required.Extensions {
-			if !slices.Contains(keypackages.SupportedExtensionTypes(), uint16(et)) {
+			if !slices.Contains(keypackages.SupportedExtensionTypes(), uint16(et)) && !cfg.hasExtensionHandler(et) {
 				return nil, fmt.Errorf("group requires extension type 0x%04x, which this library does not support: %w", uint16(et), ErrRequiredExtensionMissing)
 			}
-			caps.Extensions = append(caps.Extensions, uint16(et))
+			addExtensionType(et)
 		}
 		for _, pt := range required.Proposals {
 			if pt < uint16(ProposalTypeAdd) || pt > uint16(ProposalTypeGroupContextExtensions) {
@@ -566,6 +622,12 @@ func externalJoinerCapabilities(
 			if err := addCredentialType(ct); err != nil {
 				return nil, fmt.Errorf("group requires credential type: %w", err)
 			}
+		}
+	}
+
+	for _, ext := range groupExtensions {
+		if !slices.Contains(keypackages.SupportedExtensionTypes(), uint16(ext.Type)) && cfg.hasExtensionHandler(ext.Type) {
+			addExtensionType(ext.Type)
 		}
 	}
 

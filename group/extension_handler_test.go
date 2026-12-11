@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
@@ -11,6 +12,7 @@ import (
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/internal/tls"
 	"github.com/thomas-vilte/mls-go/keypackages"
+	"github.com/thomas-vilte/mls-go/schedule"
 )
 
 // stubHandler is a minimal ExtensionHandler for testing.
@@ -364,6 +366,105 @@ func TestExternalCommitStillRefusesAnUnknownExtensionType(t *testing.T) {
 	joiner := newTestUser(t, "carol")
 	if _, _, err := ExternalCommit(gi, ciphersuite.MLS128DHKEMP256, joiner.sigPriv, joiner.sigPub, nil, joiner.kp.LeafNode.Credential); !errors.Is(err, ErrRequiredExtensionMissing) {
 		t.Fatalf("ExternalCommit into a group with an unknown extension type: err = %v, want ErrRequiredExtensionMissing", err)
+	}
+}
+
+// appExtGroupInfo returns a new group of alice whose GroupContext sets appExtType to value and requires it in
+// required_capabilities, with its GroupInfo.
+func appExtGroupInfo(t *testing.T, value string) (*Group, *Info) {
+	t.Helper()
+	alice := newTestUserWithExtension(t, "alice", uint16(appExtType))
+	groupID, err := NewGroupIDRandom()
+	if err != nil {
+		t.Fatalf("NewGroupIDRandom: %v", err)
+	}
+	required := (&mlsext.RequiredCapabilitiesExtension{Extensions: []mlsext.ExtensionType{appExtType}}).Marshal()
+	exts := append(appExt(value), Extension{Type: mlsext.ExtensionTypeRequiredCapabilities, Data: required})
+	g, err := NewGroup(groupID, ciphersuite.MLS128DHKEMP256, alice.kp, alice.priv, WithExtensions(exts))
+	if err != nil {
+		t.Fatalf("NewGroup: %v", err)
+	}
+	gi, err := g.GetGroupInfo(alice.sigPriv)
+	if err != nil {
+		t.Fatalf("GetGroupInfo: %v", err)
+	}
+	return g, gi
+}
+
+// TestExternalCommitWithHandlersJoinsAGroupWithTheirExtension checks that a handler given to
+// ExternalCommitWithOptions makes its extension type supported, as for a Welcome: the joiner's LeafNode lists
+// the type that required_capabilities asks for, the member accepts the Commit, and the new group keeps the
+// handler.
+func TestExternalCommitWithHandlersJoinsAGroupWithTheirExtension(t *testing.T) {
+	cs := ciphersuite.MLS128DHKEMP256
+	g, gi := appExtGroupInfo(t, "ok")
+	joiner := newTestUser(t, "carol")
+	cred := joiner.kp.LeafNode.Credential
+
+	if _, _, err := ExternalCommit(gi, cs, joiner.sigPriv, joiner.sigPub, nil, cred); !errors.Is(err, ErrRequiredExtensionMissing) {
+		t.Fatalf("control: ExternalCommit without handlers: err = %v, want ErrRequiredExtensionMissing", err)
+	}
+
+	joined, staged, err := ExternalCommitWithOptions(context.Background(), gi, cs, joiner.sigPriv, joiner.sigPub, nil, cred,
+		WithJoinExtensionHandlers(appExtHandler{}))
+	if err != nil {
+		t.Fatalf("ExternalCommitWithOptions with a handler for the type: %v", err)
+	}
+	if caps := staged.commit.Path.LeafNode.Capabilities; !slices.Contains(caps.Extensions, uint16(appExtType)) {
+		t.Errorf("joiner capabilities list extensions %v, want them to include 0x%04x", caps.Extensions, uint16(appExtType))
+	}
+	if err := g.ProcessReceivedCommit(staged.authenticatedContent, 0, g.myLeafEncryptionKey); err != nil {
+		t.Fatalf("member processing the external commit: %v", err)
+	}
+	if g.Epoch() != joined.Epoch() {
+		t.Fatalf("member at epoch %d, joiner at epoch %d", g.Epoch(), joined.Epoch())
+	}
+	assertExtensionRejected(t, "commit on the joined group", commitAppExt(t, joined, joiner.sigPriv, "forbidden"))
+}
+
+// TestExternalJoinerListsTheExtensionTypesItsHandlersSupport checks that the joiner's LeafNode lists a
+// GroupContext extension type that only a handler supports, even when required_capabilities does not ask for it.
+func TestExternalJoinerListsTheExtensionTypesItsHandlersSupport(t *testing.T) {
+	g, _ := appExtGroupInfo(t, "ok")
+	cred := credentials.NewBasicCredentialFromString("carol")
+	cfg := &joinConfig{}
+	WithJoinExtensionHandlers(appExtHandler{})(cfg)
+	caps, err := externalJoinerCapabilities(g.cipherSuite, cred, g.ratchetTree, appExt("ok"), cfg)
+	if err != nil {
+		t.Fatalf("externalJoinerCapabilities: %v", err)
+	}
+	if !slices.Contains(caps.Extensions, uint16(appExtType)) {
+		t.Errorf("capabilities list extensions %v, want them to include 0x%04x", caps.Extensions, uint16(appExtType))
+	}
+}
+
+// TestExternalCommitHandlersRefuseTheGroupContext checks that the joiner does not build a Commit for a
+// GroupContext its handlers refuse.
+func TestExternalCommitHandlersRefuseTheGroupContext(t *testing.T) {
+	_, gi := appExtGroupInfo(t, "forbidden")
+	joiner := newTestUser(t, "carol")
+	_, _, err := ExternalCommitWithOptions(context.Background(), gi, ciphersuite.MLS128DHKEMP256, joiner.sigPriv,
+		joiner.sigPub, nil, joiner.kp.LeafNode.Credential, WithJoinExtensionHandlers(appExtHandler{}))
+	assertExtensionRejected(t, "ExternalCommitWithOptions", err)
+}
+
+// TestExternalCommitRefusesWelcomeOnlyOptions checks that the join options that only apply to a Welcome are
+// refused instead of being ignored.
+func TestExternalCommitRefusesWelcomeOnlyOptions(t *testing.T) {
+	_, gi := appExtGroupInfo(t, "ok")
+	joiner := newTestUser(t, "carol")
+	for name, opt := range map[string]JoinOption{
+		"WithExternalRatchetTree": WithExternalRatchetTree([]byte{0x01}),
+		"WithIdentityEquivalence": WithIdentityEquivalence(sameCredentialIdentity),
+		"WithResumptionContext": WithResumptionContext(func([]byte, uint64, schedule.ResumptionPSKUsage) (*ResumptionContext, error) {
+			return nil, nil
+		}),
+	} {
+		_, _, err := ExternalCommitWithOptions(context.Background(), gi, ciphersuite.MLS128DHKEMP256, joiner.sigPriv,
+			joiner.sigPub, nil, joiner.kp.LeafNode.Credential, WithJoinExtensionHandlers(appExtHandler{}), opt)
+		if !errors.Is(err, errJoinOptionNotForExternalCommit) {
+			t.Errorf("%s: err = %v, want errJoinOptionNotForExternalCommit", name, err)
+		}
 	}
 }
 

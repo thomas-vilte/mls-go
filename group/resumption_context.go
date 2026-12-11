@@ -37,7 +37,7 @@ type ResumptionContextResolver func(groupID []byte, epoch uint64, usage schedule
 // or the issuer and subject of the leaf certificate of an X.509 credential.
 type IdentityEquivalence func(a, b *credentials.Credential) bool
 
-// JoinOption configures JoinFromWelcomeWithOptions.
+// JoinOption configures JoinFromWelcomeWithOptions and ExternalCommitWithOptions.
 type JoinOption func(*joinConfig)
 
 type joinConfig struct {
@@ -56,7 +56,8 @@ func WithExternalRatchetTree(tree []byte) JoinOption {
 
 // WithJoinExtensionHandlers registers application extension handlers on the joined group. A GroupContext
 // extension of a type with a handler counts as supported by the joiner (RFC 9420 §13.4), and the handlers validate
-// the GroupContext before the join succeeds. See Group.SetExtensionHandlers.
+// the GroupContext before the join succeeds. It applies to a Welcome and to an external commit. See
+// Group.SetExtensionHandlers.
 func WithJoinExtensionHandlers(handlers ...ExtensionHandler) JoinOption {
 	return func(c *joinConfig) { c.extensionHandlers = append(c.extensionHandlers, handlers...) }
 }

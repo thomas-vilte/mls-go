@@ -753,7 +753,7 @@ func TestExternalJoinerCapabilitiesRefusesWhatItCannotMeet(t *testing.T) {
 		{Type: extensions.ExtensionTypeRequiredCapabilities, Data: (&extensions.RequiredCapabilitiesExtension{
 			Extensions: []extensions.ExtensionType{extensions.ExtensionTypeApplicationID},
 		}).Marshal()},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("control: externalJoinerCapabilities: %v", err)
 	}
@@ -763,7 +763,7 @@ func TestExternalJoinerCapabilitiesRefusesWhatItCannotMeet(t *testing.T) {
 
 	if _, err := externalJoinerCapabilities(cs, basic, aliceGroup.ratchetTree, []Extension{
 		{Type: extensions.ExtensionTypeRequiredCapabilities, Data: []byte{0x01}},
-	}); !errors.Is(err, ErrGroupInfoUnmarshal) {
+	}, nil); !errors.Is(err, ErrGroupInfoUnmarshal) {
 		t.Errorf("required_capabilities that does not parse: err = %v, want ErrGroupInfoUnmarshal", err)
 	}
 
@@ -773,12 +773,12 @@ func TestExternalJoinerCapabilitiesRefusesWhatItCannotMeet(t *testing.T) {
 		{Credentials: []credentials.CredentialType{0xFF00}},
 	} {
 		exts := []Extension{{Type: extensions.ExtensionTypeRequiredCapabilities, Data: required.Marshal()}}
-		if _, err := externalJoinerCapabilities(cs, basic, aliceGroup.ratchetTree, exts); !errors.Is(err, ErrRequiredExtensionMissing) {
+		if _, err := externalJoinerCapabilities(cs, basic, aliceGroup.ratchetTree, exts, nil); !errors.Is(err, ErrRequiredExtensionMissing) {
 			t.Errorf("unsupported required capabilities %+v: got %v, want ErrRequiredExtensionMissing", required, err)
 		}
 	}
 	unsupported := &credentials.Credential{CredentialType: 0xFF00}
-	if _, err := externalJoinerCapabilities(cs, unsupported, aliceGroup.ratchetTree, nil); !errors.Is(err, ErrRequiredExtensionMissing) {
+	if _, err := externalJoinerCapabilities(cs, unsupported, aliceGroup.ratchetTree, nil, nil); !errors.Is(err, ErrRequiredExtensionMissing) {
 		t.Errorf("unsupported joiner credential: got %v, want ErrRequiredExtensionMissing", err)
 	}
 
@@ -786,7 +786,7 @@ func TestExternalJoinerCapabilitiesRefusesWhatItCannotMeet(t *testing.T) {
 	member := *tree.GetLeaf(0).LeafData
 	member.Credential = unsupported
 	tree.GetLeaf(0).LeafData = &member
-	if _, err := externalJoinerCapabilities(cs, basic, tree, nil); !errors.Is(err, ErrRequiredExtensionMissing) {
+	if _, err := externalJoinerCapabilities(cs, basic, tree, nil, nil); !errors.Is(err, ErrRequiredExtensionMissing) {
 		t.Errorf("member with an unsupported credential type: err = %v, want ErrRequiredExtensionMissing", err)
 	}
 }
