@@ -60,7 +60,7 @@ func TestEraseLeavesOtherSecretsUsable(t *testing.T) {
 }
 
 // TestEraseOfNilSecretIsANoOp checks that erasing a nil secret does not panic.
-func TestEraseOfNilSecretIsANoOp(t *testing.T) {
+func TestEraseOfNilSecretIsANoOp(_ *testing.T) {
 	var s *Secret
 	s.Erase()
 }
