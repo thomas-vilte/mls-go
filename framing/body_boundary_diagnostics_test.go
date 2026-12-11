@@ -85,7 +85,7 @@ func TestSkipVLBytesMatchesReadVLBytes(t *testing.T) {
 // body ends in linear time. The bound is generous: it detects quadratic regressions, it does not measure
 // performance.
 func TestLargeBodyWithoutDecoderCompletes(t *testing.T) {
-	data := bytes.Repeat([]byte{0x00}, 1<<20)
+	data := make([]byte, 1<<20)
 	start := time.Now()
 	_, err := readRawBody(tls.NewReader(data), nil, ContentTypeProposal, false, true)
 	elapsed := time.Since(start)

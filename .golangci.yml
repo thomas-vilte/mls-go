@@ -1,5 +1,11 @@
 version: "2"
 
+run:
+  # Lint the test files behind the diagnostics tag too. No file is excluded by
+  # the tag, so this covers everything.
+  build-tags:
+    - diagnostics
+
 linters:
   default: none
   enable:

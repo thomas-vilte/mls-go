@@ -11,7 +11,7 @@ name: Build interop images
 #   - manually via workflow_dispatch
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
     paths:
       - "docker/Dockerfile.mlspp"
       - "docker/Dockerfile.openmls"

@@ -1,0 +1,27 @@
+# Version updates. Security updates are enabled in the repository settings and
+# work without this file. Each ecosystem gets one grouped PR per run.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /interop/server
+      - /interop/testrunner
+    schedule:
+      interval: monthly
+    groups:
+      go-modules:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore
+      include: scope

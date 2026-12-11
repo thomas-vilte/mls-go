@@ -598,8 +598,9 @@ func TestCICoversNestedModules(t *testing.T) {
 			t.Errorf("nested module %q is not in the nested CI matrix line %q", m, strings.TrimSpace(matrixLine))
 		}
 	}
-	// Each nested module must run vet and uncached tests with the race detector.
-	for _, step := range []string{"go vet ./...", "go test -race -count=1 ./..."} {
+	// Each nested module must run vet and uncached tests with the race detector, including the
+	// tests behind the diagnostics tag.
+	for _, step := range []string{"go vet ./...", "go test -race -count=1 -tags diagnostics ./..."} {
 		if !strings.Contains(ci, step) {
 			t.Errorf("ci.yml does not run %q for the nested modules", step)
 		}

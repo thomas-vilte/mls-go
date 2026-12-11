@@ -1,0 +1,38 @@
+name: Benchmarks
+
+# Benchmarks used to run on every PR without anything reading them. They run
+# weekly now, and by hand when a change may affect performance. The results
+# go to the run summary.
+on:
+  schedule:
+    - cron: '0 7 * * 1' # weekly on Monday at 07:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Run benchmarks
+        run: go test -run '^$' -bench . -benchmem -count=5 ./group ./ciphersuite | tee bench.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### Benchmarks'
+            echo '```'
+            grep -E '^(Benchmark|goos|goarch|cpu)' bench.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
