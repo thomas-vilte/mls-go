@@ -10,32 +10,12 @@
 
 <p align="center">
   <a href="https://pkg.go.dev/github.com/thomas-vilte/mls-go"><img src="https://pkg.go.dev/badge/github.com/thomas-vilte/mls-go.svg" alt="Go Reference"></a>
+  <a href="https://github.com/thomas-vilte/mls-go/releases/latest"><img src="https://img.shields.io/github/v/release/thomas-vilte/mls-go" alt="Latest release"></a>
   <a href="https://github.com/thomas-vilte/mls-go/actions/workflows/ci.yml"><img src="https://github.com/thomas-vilte/mls-go/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://codecov.io/gh/thomas-vilte/mls-go"><img src="https://codecov.io/gh/thomas-vilte/mls-go/branch/master/graph/badge.svg" alt="Coverage"></a>
+  <a href="https://codecov.io/gh/thomas-vilte/mls-go"><img src="https://codecov.io/gh/thomas-vilte/mls-go/branch/main/graph/badge.svg" alt="Coverage"></a>
   <a href="https://www.rfc-editor.org/rfc/rfc9420"><img src="https://img.shields.io/badge/RFC-9420-blue" alt="RFC 9420"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
 </p>
-
-## Performance
-
-Benchmarked on Intel Core i3-9100F (4 cores), linux/amd64, Go toolchain used by this repo.
-UpdatePath path-secret encryption runs in parallel (one goroutine per filtered copath level).
-
-| Operation       | 2 members | 10 members | 50 members | 100 members | 500 members |
-|-----------------|-----------|------------|------------|-------------|-------------|
-| Commit          | 468 us    | 1.15 ms    | 3.48 ms    | 6.80 ms     | 34.7 ms     |
-| JoinFromWelcome | 693 us    | 1.92 ms    | 8.08 ms    | 15.8 ms     | 77.7 ms     |
-| SendMessage     | 50.4 us   | 49.3 us    | 52.1 us    | 49.8 us     | 51.3 us     |
-| ReceiveMessage  | 87.3 us   | 87.9 us    | 89.8 us    | 89.3 us     | 90.5 us     |
-
-`Commit` and `JoinFromWelcome` scale with group size because they walk the ratchet
-tree. `SendMessage`/`ReceiveMessage` stay flat: each message only advances the
-sender's own secret tree ratchet, independent of how many other members are in
-the group.
-
-Run with: `go test ./group/... -run=^$ -bench=BenchmarkCommit -benchmem -count=5` and `go test ./group/... -run=^$ -bench=BenchmarkJoinFromWelcome -benchmem -count=5` (swap in `BenchmarkSendMessage` / `BenchmarkReceiveMessage` for the messaging rows).
-
-**Current status:** `v1.3.0` — stable, interop-verified.
 
 ## Why This Exists
 
@@ -106,7 +86,11 @@ unimplemented OpenMLS handlers.
 
 ## Quick Start
 
-The recommended entry point is the `mls.Client` API.
+```bash
+go get github.com/thomas-vilte/mls-go@latest
+```
+
+It needs Go 1.26 or later. The recommended entry point is the `mls.Client` API.
 
 ```go
 package main
@@ -160,6 +144,7 @@ client.ListMembers(ctx, groupID)    // active members with identity + signing ke
 client.CreateGroup(ctx)
 client.InviteMember(ctx, groupID, memberKPBytes)        // → commit, welcome
 client.JoinGroup(ctx, welcomeBytes)                     // → groupID
+client.JoinGroupWithRatchetTree(ctx, welcomeBytes, tree, nil) // tree sent apart from the Welcome
 client.ExternalJoin(ctx, groupInfoBytes)                // → groupID, commit
 client.RemoveMember(ctx, groupID, memberIdentity)       // → commit (not the caller's own identity)
 client.LeaveGroup(ctx, groupID)                         // → signed Remove proposal; local state deleted - see note below
@@ -169,6 +154,7 @@ client.ProposeAddMember(ctx, groupID, memberKPBytes)    // → signed PublicMess
 client.ProposeRemoveMember(ctx, groupID, memberIdentity)
 client.CommitPendingProposals(ctx, groupID)             // → commit, welcome (auto-merge)
 client.CancelPendingProposals(ctx, groupID)             // discard without committing
+client.ProcessPublicMessage(ctx, groupID, msgBytes)      // proposal or commit sent as a PublicMessage
 
 // RFC §14 staged commit (DS conflict-safe)
 handle, _  := client.CommitPendingProposalsStaged(ctx, groupID) // generate only, no state change
@@ -178,6 +164,7 @@ _           = client.DiscardPendingCommit(ctx, handle)          // DS rejected �
 
 // Maintenance
 client.SelfUpdate(ctx, groupID)                         // rotate leaf encryption key
+client.Branch(ctx, groupID, otherMemberKPs)             // → new subgroup with some of the members
 
 // Messaging
 client.SendMessage(ctx, groupID, plaintext)                         // → ciphertext
@@ -199,7 +186,7 @@ client.ProcessCommit(ctx, groupID, commitBytes)
 > followed by `CommitPendingProposals`), and the epoch advances with that commit. A member cannot remove itself
 > with a commit (RFC 9420 §12.2), so `RemoveMember` refuses the caller's own identity.
 >
-> **Breaking change:** earlier versions returned a commit from `LeaveGroup`. Code that broadcast that commit
+> **Breaking change:** before v1.7.0, `LeaveGroup` returned a commit. Code that broadcast that commit
 > must now broadcast the returned proposal instead.
 
 ### Options
@@ -211,6 +198,8 @@ mls.NewClient(identity, cs,
     mls.WithX509Credential(certDER, privKey),       // X.509 instead of Basic
     mls.WithPaddingSize(32),                        // AEAD padding in bytes
     mls.WithCacheStrategy(mls.CacheAlways),         // keep state in memory
+    mls.WithExtensionHandler(handler),              // your own GroupContext extensions
+    mls.WithExternalResyncPolicy(policy),           // may an external join replace a member?
     mls.WithEventHandler(func(e mls.GroupEvent) {  // lifecycle callbacks
         // EventMemberJoined, EventMemberRemoved, EventEpochAdvanced,
         // EventMessageReceived, EventSelfUpdated
@@ -288,7 +277,7 @@ docker compose -f docker/docker-compose.yml build mls-go
 # Self-interop (all suites in parallel, ~8 min)
 ./docker/run-interop.sh self
 
-# Cross-interop against mlspp
+# Cross-interop against mlspp (one suite at a time)
 ./docker/run-interop.sh cross
 
 # Cross-interop against OpenMLS
@@ -300,6 +289,25 @@ SUITES="2" ./docker/run-interop.sh self
 # Stress mode (includes deep_random, takes longer)
 RUN_STRESS=1 ./docker/run-interop.sh self
 ```
+
+## Performance
+
+Benchmarked on Intel Core i3-9100F (4 cores), linux/amd64, before v1.7.0. The review fixes add checks, so expect small differences.
+UpdatePath path-secret encryption runs in parallel (one goroutine per filtered copath level).
+
+| Operation       | 2 members | 10 members | 50 members | 100 members | 500 members |
+|-----------------|-----------|------------|------------|-------------|-------------|
+| Commit          | 468 us    | 1.15 ms    | 3.48 ms    | 6.80 ms     | 34.7 ms     |
+| JoinFromWelcome | 693 us    | 1.92 ms    | 8.08 ms    | 15.8 ms     | 77.7 ms     |
+| SendMessage     | 50.4 us   | 49.3 us    | 52.1 us    | 49.8 us     | 51.3 us     |
+| ReceiveMessage  | 87.3 us   | 87.9 us    | 89.8 us    | 89.3 us     | 90.5 us     |
+
+`Commit` and `JoinFromWelcome` scale with group size because they walk the ratchet
+tree. `SendMessage`/`ReceiveMessage` stay flat: each message only advances the
+sender's own secret tree ratchet, independent of how many other members are in
+the group.
+
+Run with: `go test ./group/... -run=^$ -bench=BenchmarkCommit -benchmem -count=5` and `go test ./group/... -run=^$ -bench=BenchmarkJoinFromWelcome -benchmem -count=5` (swap in `BenchmarkSendMessage` / `BenchmarkReceiveMessage` for the messaging rows).
 
 ## Security
 
