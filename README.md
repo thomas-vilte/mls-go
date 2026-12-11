@@ -79,11 +79,11 @@ Suites 0x0004 and 0x0006 need X448 and Ed448, which are not in the Go standard l
 
 Tested against other MLS implementations via Docker:
 
-| Target        | Suites  | Result                                                   |
-|---------------|---------|----------------------------------------------------------|
-| mls-go self   | 1, 2, 3 | 21/21 PASS                                               |
-| mlspp cross   | 1, 2, 3 | 21/21 PASS                                               |
-| OpenMLS cross | 1, 2, 3 | 12/12 PASS (subset; sequential mode required)            |
+| Target        | Suites  | Result     |
+|---------------|---------|------------|
+| mls-go self   | 1, 2, 3 | 21/21 PASS |
+| mlspp cross   | 1, 2, 3 | 21/21 PASS |
+| OpenMLS cross | 1, 2, 3 | 21/21 PASS |
 
 Scenarios: `welcome_join`, `application`, `commit`, `external_join`, `external_proposals`, `reinit`, `branch`.
 
@@ -91,15 +91,9 @@ The unit tests also run the official MLS test vectors from [mls-implementations]
 
 ### OpenMLS Note
 
-OpenMLS cross-interop is **experimental** and limited to a subset of configs
-(`welcome_join`, `application`, `external_join`, `deep_random`). The OpenMLS
-Docker image tracks upstream HEAD without a pinned revision, so results can
-drift after upstream changes. If the OpenMLS cross suite fails, check whether
-the error originates from the OpenMLS interop client (e.g. key-store lookup
-failures) before assuming a regression in mls-go.
-
-See `interop/README.md` for details on the supported subset and known
-unimplemented OpenMLS handlers.
+The OpenMLS client is built at a pinned revision (`OPENMLS_REV` in
+`docker/Dockerfile.openmls`), with a small patch for its wire-format policies.
+See `interop/README.md` for the details and for how to move to a newer OpenMLS.
 
 ## Quick Start
 
