@@ -4,13 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.8.0] - 2026-12-11
+
+[v1.8.0]: https://github.com/thomas-vilte/mls-go/compare/v1.7.1...v1.8.0
+
+A Client with extension handlers can now join by external commit, not only by Welcome. The rest is interop and CI work: the intermittent mlspp failure is fixed and the interop tests also run cipher suite 5. Numbers in parentheses are pull requests.
+
 ### New API
 
-- `group.ExternalCommitWithOptions` takes join options. With `WithJoinExtensionHandlers`, an external joiner accepts a GroupContext extension of a type it has a handler for, as a joiner by Welcome already did (RFC 9420 §13.4): the handlers validate the GroupContext before the Commit is built, the LeafNode lists the type in its capabilities, and the new group keeps the handlers. The options that only apply to a Welcome return an error. `Client.ExternalJoin` passes the handlers of `WithExtensionHandler`, so a Client can now join by external commit a group with an application extension it handles.
+- `group.ExternalCommitWithOptions` takes join options. With `WithJoinExtensionHandlers`, an external joiner accepts a GroupContext extension of a type it has a handler for, as a joiner by Welcome already did (RFC 9420 §13.4): the handlers validate the GroupContext before the Commit is built, the LeafNode lists the type in its capabilities, and the new group keeps the handlers. The options that only apply to a Welcome return an error. `Client.ExternalJoin` passes the handlers of `WithExtensionHandler`, so a Client can now join by external commit a group with an application extension it handles (#212).
 
 ### Other changes
 
-- The mlspp interop image gives every entry of the interop client's caches its own ID. The client took the ID from the first 4 bytes of a hash and kept the old entry when two shared one, and its state cache holds tens of thousands of entries over a full cross run, so about one run in five failed one scenario with another group's state. This was the intermittent mlspp failure the interop workflow has shown since at least October.
+- The mlspp interop image gives every entry of the interop client's caches its own ID. The client took the ID from the first 4 bytes of a hash and kept the old entry when two shared one. Its caches grow for the whole cross run, so now and then one scenario went on with another group's state and failed; in a test of 8 runs, 2 failed. With the fix, 24 runs out of 24 passed. This was the intermittent mlspp failure the interop workflow had shown since October (#213).
+- mlspp is built at a pinned revision, and an image change is built and tested on main as well as on pull requests (#210).
+- The interop tests also run cipher suite 5 (P-521) against mls-go and mlspp, on main, nightly and on manual runs. Pull requests run suites 1 to 3 because suite 5 adds about 25 minutes (#211).
+- No more emoji in the docs, code comments and CI output (#209).
 
 ## [v1.7.1] - 2026-12-11
 
