@@ -15,6 +15,8 @@ CROSS_TARGET="${CROSS_TARGET:-mlspp}"
 # gRPC connections: their interop servers race on internal state IDs, which
 # can scramble KeyPackages/Welcomes between suites and cause spurious
 # failures (typically in the last-run configs, e.g. reinit/branch).
+# mlspp's caches have no lock, so concurrent calls still race after the cache
+# ID fix in docker/Dockerfile.mlspp.
 # Self-interop (mls-go vs mls-go) handles concurrency fine and stays parallel.
 # SEQUENTIAL=1 applies to self unless SEQUENTIAL_SELF is set; cross is sequential by default.
 SEQUENTIAL_SELF="${SEQUENTIAL_SELF:-${SEQUENTIAL:-}}"
