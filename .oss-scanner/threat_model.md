@@ -10,10 +10,10 @@ Audit the `main` branch. The library is the root module (`github.com/thomas-vilt
 
 Treat every byte that comes from outside the local member as untrusted:
 
-- **The Delivery Service and the network.** They can drop, delay, replay, reorder and equivocate messages, and they see everything outside the ciphertexts. They must not be able to read application messages, forge a member's messages or commits, or make members disagree on the group state without the members noticing.
-- **Non-members.** Anyone can send a KeyPackage, a Welcome, a GroupInfo, an external commit, or a PublicMessage or PrivateMessage for a group.
-- **Malicious members.** A current member holds the group secrets and a signature key. It can send well-formed but invalid proposals, commits, UpdatePaths and ratchet trees. A member must not be able to impersonate another member, keep access after it is removed, learn secrets of epochs it is not part of, or put other members in diverging or broken state.
-- **External senders** listed in the group's `external_senders` extension, limited to the proposals RFC 9420 §12.1.8 allows them.
+- The Delivery Service and the network. They can drop, delay, replay, reorder and equivocate messages, and they see everything outside the ciphertexts. They must not be able to read application messages, forge a member's messages or commits, or make members disagree on the group state without the members noticing.
+- Non-members. Anyone can send a KeyPackage, a Welcome, a GroupInfo, an external commit, or a PublicMessage or PrivateMessage for a group.
+- Malicious members. A current member holds the group secrets and a signature key. It can send well-formed but invalid proposals, commits, UpdatePaths and ratchet trees. A member must not be able to impersonate another member, keep access after it is removed, learn secrets of epochs it is not part of, or put other members in diverging or broken state.
+- External senders listed in the group's `external_senders` extension, limited to the proposals RFC 9420 §12.1.8 allows them.
 
 The local application, its configuration and callbacks (credential validators, proposal policies, extension handlers, storage implementations) are trusted. The local signature and HPKE private keys and the serialized group state are trusted while they are on the device; see "Leave alone" below.
 
@@ -61,10 +61,10 @@ There are fuzz targets in `framing`, `messages`, `treesync`, `ciphersuite` and `
 
 ## How we rate severity
 
-- **Critical:** a non-member or the DS reads application messages or group secrets, or forges messages or commits that members accept, with no unusual configuration.
-- **High:** the same done by a current or removed member beyond what RFC 9420 allows; members accepting a forged or invalid Welcome, GroupInfo or ratchet tree in a way that breaks authentication or confidentiality; secrets derivable from public data in a specific case; a crash or unbounded resource use that a non-member can trigger remotely.
-- **Medium:** members diverging on the group state, or a rejected message that still changes state; a required RFC 9420 check missing without a demonstrated attack; secrets kept in memory or storage longer than §9.2 allows; a crash or resource exhaustion that only a current member can trigger.
-- **Low:** problems that need the local application to misuse the API, defense in depth, and non-compliance with no security effect.
+- Critical: a non-member or the DS reads application messages or group secrets, or forges messages or commits that members accept, with no unusual configuration.
+- High: the same done by a current or removed member beyond what RFC 9420 allows; members accepting a forged or invalid Welcome, GroupInfo or ratchet tree in a way that breaks authentication or confidentiality; secrets derivable from public data in a specific case; a crash or unbounded resource use that a non-member can trigger remotely.
+- Medium: members diverging on the group state, or a rejected message that still changes state; a required RFC 9420 check missing without a demonstrated attack; secrets kept in memory or storage longer than §9.2 allows; a crash or resource exhaustion that only a current member can trigger.
+- Low: problems that need the local application to misuse the API, defense in depth, and non-compliance with no security effect.
 
 A finding should show which party sends what, through which public function, and what goes wrong for whom. A finding that only holds if the attacker already controls the local device, its keys or its stored state is not in scope.
 

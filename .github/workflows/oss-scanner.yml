@@ -1,12 +1,7 @@
 name: OSS Scanner image
 
-# Builds .oss-scanner/Dockerfile, the image Anthropic's OSS Scanner uses to
-# audit this repository, and runs the tests inside it with no network, the
-# way the scanner runs. A broken image would otherwise only show up as a
-# build failure email from the scanner.
-#
-# Not a required check, so the paths filter is safe. Runs weekly too, because
-# the base image and the module downloads can change without a commit here.
+# Checks that the OSS Scanner image still builds and that the tests pass in it
+# without network.
 on:
   pull_request:
     branches: [main]
