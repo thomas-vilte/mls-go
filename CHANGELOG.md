@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### New API
+
+- `group.ExternalCommitWithOptions` takes join options. With `WithJoinExtensionHandlers`, an external joiner accepts a GroupContext extension of a type it has a handler for, as a joiner by Welcome already did (RFC 9420 §13.4): the handlers validate the GroupContext before the Commit is built, the LeafNode lists the type in its capabilities, and the new group keeps the handlers. The options that only apply to a Welcome return an error. `Client.ExternalJoin` passes the handlers of `WithExtensionHandler`, so a Client can now join by external commit a group with an application extension it handles.
+
 ### Other changes
 
 - The mlspp interop image gives every entry of the interop client's caches its own ID. The client took the ID from the first 4 bytes of a hash and kept the old entry when two shared one, and its state cache holds tens of thousands of entries over a full cross run, so about one run in five failed one scenario with another group's state. This was the intermittent mlspp failure the interop workflow has shown since at least October.

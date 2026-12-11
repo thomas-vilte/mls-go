@@ -1797,13 +1797,21 @@ func (c *Client) ExternalJoin(ctx context.Context, groupInfoBytes []byte) (group
 	if err != nil {
 		return nil, nil, fmt.Errorf("unmarshaling group info: %w", err)
 	}
-	g, staged, err := group.ExternalCommit(
+	var opts []group.JoinOption
+	if len(c.extensionHandlers) > 0 {
+		// As for a Welcome, the handlers make their extension types supported for the joiner (RFC 9420 §13.4)
+		// and validate the GroupContext before the Commit is built.
+		opts = append(opts, group.WithJoinExtensionHandlers(c.extensionHandlers...))
+	}
+	g, staged, err := group.ExternalCommitWithOptions(
+		ctx,
 		groupInfo,
 		groupInfo.GroupContext.CipherSuite,
 		c.sigKey,
 		c.sigKey.PublicKey(),
 		nil,
 		c.credWithKey.Credential,
+		opts...,
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating external commit: %w", err)
