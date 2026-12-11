@@ -9,8 +9,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels its previous run. On main each commit gets its own
+# group: with a shared one, GitHub drops the queued run of a commit when the
+# next merge arrives, and that commit is never tested.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # The tests run with the diagnostics tag: it only adds test files, so the run
