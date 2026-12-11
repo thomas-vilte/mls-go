@@ -13,17 +13,18 @@ import (
 
 // Additional diagnostics for the KeyPackage and LeafNode parsers.
 
-func newDiagnosticKeyPackage(t *testing.T) (*KeyPackage, []byte) {
+func newDiagnosticKeyPackage(t *testing.T) (kp *KeyPackage, raw []byte) {
 	t.Helper()
 	cred, _, err := credentials.GenerateCredentialWithKeyForCS([]byte("parse"), ciphersuite.MLS128DHKEMP256)
 	if err != nil {
 		t.Fatalf("GenerateCredentialWithKeyForCS: %v", err)
 	}
-	kp, _, err := Generate(cred, ciphersuite.MLS128DHKEMP256)
+	kp, _, err = Generate(cred, ciphersuite.MLS128DHKEMP256)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
-	return kp, kp.Marshal()
+	raw = kp.Marshal()
+	return kp, raw
 }
 
 // TestKeyPackageWithTrailingBytesRejected checks that a valid KeyPackage followed by bytes is refused.
