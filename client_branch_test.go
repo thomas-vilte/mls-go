@@ -1,10 +1,18 @@
 package mls
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
+	"github.com/thomas-vilte/mls-go/credentials"
+	"github.com/thomas-vilte/mls-go/group"
+	memorystore "github.com/thomas-vilte/mls-go/storage/memory"
 )
 
 // TestClientBranch_EndToEnd exercises RFC 9420 §11.3 subgroup branching
@@ -222,5 +230,274 @@ func TestClientBranch_NoOtherMembers(t *testing.T) {
 	}
 	if epoch != 1 {
 		t.Fatalf("epoch = %d, want 1", epoch)
+	}
+}
+
+func TestClientBranchConcurrentClose(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cs := ciphersuite.MLS128DHKEMP256
+
+	// Close is terminal, so each round needs a new client.
+	const rounds = 300
+	for round := 0; round < rounds; round++ {
+		c, err := NewClient([]byte(fmt.Sprintf("alice-%d", round)), cs)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		groupID, err := c.CreateGroup(ctx)
+		if err != nil {
+			t.Fatalf("CreateGroup: %v", err)
+		}
+
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			defer func() {
+				if r := recover(); r != nil {
+					errs <- fmt.Errorf("Branch panicked: %v", r)
+				}
+			}()
+			<-start
+			if _, _, _, err := c.Branch(ctx, groupID, nil); err != nil && !errors.Is(err, ErrClientClosed) {
+				errs <- fmt.Errorf("Branch: %w", err)
+			}
+		})
+		wg.Go(func() {
+			<-start
+			if err := c.Close(); err != nil {
+				errs <- fmt.Errorf("Close: %w", err)
+			}
+		})
+
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		if _, _, _, err := c.Branch(ctx, groupID, nil); !errors.Is(err, ErrClientClosed) {
+			t.Fatalf("round %d: Branch after Close: err = %v, want ErrClientClosed", round, err)
+		}
+	}
+}
+
+// branchSaveHookStore runs a one-time hook before saving group state.
+type branchSaveHookStore struct {
+	*memorystore.Store
+	onSave func()
+}
+
+func (s *branchSaveHookStore) SaveGroupState(ctx context.Context, groupID *group.ID, state []byte) error {
+	if hook := s.onSave; hook != nil {
+		s.onSave = nil
+		hook()
+	}
+	return s.Store.SaveGroupState(ctx, groupID, state)
+}
+
+func TestClientBranchCloseDuringCommit(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cs := ciphersuite.MLS128DHKEMP256
+
+	store := &branchSaveHookStore{Store: memorystore.NewStore()}
+	c, err := NewClient([]byte("alice"), cs, WithStorage(store, store))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+
+	groupID, err := c.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+
+	// Close runs in its own goroutine, started from inside Branch's commit. Close waits for the store write in
+	// progress, and that write is the one that runs the hook, so Close cannot run on the same goroutine. The hook
+	// returns once Close has set closed, the write then completes, and Close finishes. The window is the same as
+	// before: Close runs while Branch is committing and before it registers.
+	closeDone := make(chan error, 1)
+	store.onSave = func() {
+		go func() { closeDone <- c.Close() }()
+		for !c.isClosed() {
+			runtime.Gosched()
+		}
+	}
+
+	var branchErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("Branch panicked: %v", r)
+			}
+		}()
+		_, _, _, branchErr = c.Branch(ctx, groupID, nil)
+	}()
+
+	closeErr := <-closeDone
+	if closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+	if !errors.Is(branchErr, ErrClientClosed) {
+		t.Fatalf("Branch: err = %v, want ErrClientClosed", branchErr)
+	}
+}
+
+// TestBranchUsesFreshGroupIDAndKeepsParent checks that Branch gives the subgroup a new group ID, so the member
+// who joins it accepts its Welcome (RFC 9420 §12.4.3), and that the parent group keeps its epoch and keeps
+// working for the brancher and for that member.
+func TestBranchUsesFreshGroupIDAndKeepsParent(t *testing.T) {
+	ctx := context.Background()
+	alice := newGroupIDTestClient(t, "alice")
+	charlie := newGroupIDTestClient(t, "charlie")
+
+	kp, err := charlie.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes(parent): %v", err)
+	}
+	parentID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	_, welcome, err := alice.InviteMember(ctx, parentID, kp)
+	if err != nil {
+		t.Fatalf("InviteMember: %v", err)
+	}
+	if _, err := charlie.JoinGroup(ctx, welcome); err != nil {
+		t.Fatalf("JoinGroup(parent): %v", err)
+	}
+	parentEpoch := mustEpoch(t, alice, parentID)
+
+	kpBranch, err := charlie.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes(branch): %v", err)
+	}
+	branchID, _, branchWelcome, err := alice.Branch(ctx, parentID, [][]byte{kpBranch})
+	if err != nil {
+		t.Fatalf("Branch: %v", err)
+	}
+	if bytes.Equal(branchID, parentID) {
+		t.Fatalf("Branch reused the parent group ID %x", parentID)
+	}
+	if got := mustEpoch(t, alice, parentID); got != parentEpoch {
+		t.Fatalf("alice's parent epoch after Branch = %d, want %d", got, parentEpoch)
+	}
+
+	pskKey, pskSecret, err := charlie.ResumptionPSK(ctx, parentID)
+	if err != nil {
+		t.Fatalf("ResumptionPSK: %v", err)
+	}
+	joined, err := charlie.JoinGroupWithPSKs(ctx, branchWelcome, map[string][]byte{pskKey: pskSecret})
+	if err != nil {
+		t.Fatalf("JoinGroupWithPSKs(branch): %v", err)
+	}
+	if !bytes.Equal(joined, branchID) {
+		t.Fatalf("charlie joined %x, want the branch %x", joined, branchID)
+	}
+	if got := mustEpoch(t, charlie, parentID); got != parentEpoch {
+		t.Fatalf("charlie's parent epoch after joining the branch = %d, want %d", got, parentEpoch)
+	}
+
+	msg, err := alice.SendMessage(ctx, parentID, []byte("parent still works"))
+	if err != nil {
+		t.Fatalf("SendMessage(parent): %v", err)
+	}
+	got, err := charlie.ReceiveMessage(ctx, parentID, msg)
+	if err != nil {
+		t.Fatalf("ReceiveMessage(parent): %v", err)
+	}
+	if !bytes.Equal(got.Plaintext, []byte("parent still works")) {
+		t.Fatalf("ReceiveMessage(parent) = %q", got.Plaintext)
+	}
+}
+
+// branchLockProbe records whether the source entry lock is free during validation.
+type branchLockProbe struct {
+	entry    *groupEntry
+	identity []byte
+	calls    int
+	unlocked int
+}
+
+func (p *branchLockProbe) ValidateCredential(_ context.Context, cred *credentials.Credential) error {
+	if !bytes.Equal(cred.Identity, p.identity) {
+		return nil
+	}
+	p.calls++
+	if p.entry.mu.TryLock() {
+		p.unlocked++
+		p.entry.mu.Unlock()
+	}
+	return nil
+}
+
+func TestClientBranchHoldsSourceLock(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cs := ciphersuite.MLS128DHKEMP256
+	bobIdentity := []byte("bob")
+	probe := &branchLockProbe{identity: bobIdentity}
+
+	alice, err := NewClient(
+		[]byte("alice"),
+		cs,
+		WithCacheStrategy(CacheAlways),
+		WithCredentialValidator(probe),
+	)
+	if err != nil {
+		t.Fatalf("NewClient(alice): %v", err)
+	}
+	t.Cleanup(func() {
+		if err := alice.Close(); err != nil {
+			t.Errorf("Close(alice): %v", err)
+		}
+	})
+
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	alice.mu.Lock()
+	probe.entry = alice.groupEntries[groupCacheKeyBytes(groupID)]
+	alice.mu.Unlock()
+	if probe.entry == nil {
+		t.Fatal("CreateGroup did not register an entry")
+	}
+
+	bob, err := NewClient(bobIdentity, cs)
+	if err != nil {
+		t.Fatalf("NewClient(bob): %v", err)
+	}
+	t.Cleanup(func() {
+		if err := bob.Close(); err != nil {
+			t.Errorf("Close(bob): %v", err)
+		}
+	})
+
+	bobKP, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+
+	if _, _, _, err := alice.Branch(ctx, groupID, [][]byte{bobKP}); err != nil {
+		t.Fatalf("Branch: %v", err)
+	}
+	if probe.calls == 0 {
+		t.Fatal("validator was not called for the other member's KeyPackage")
+	}
+	if probe.unlocked > 0 {
+		t.Fatalf("credential validation ran without the source entry lock in %d of %d calls",
+			probe.unlocked, probe.calls)
 	}
 }
