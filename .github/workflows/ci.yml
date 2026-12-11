@@ -57,6 +57,10 @@ jobs:
       - name: Test
         run: go test ./...
 
+      - name: Test (interop/server)
+        working-directory: interop/server
+        run: go test ./...
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

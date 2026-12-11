@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -16,7 +17,12 @@ import (
 // The process is killed when the test ends.
 func startServer(t *testing.T, args ...string) {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "mls-go-server")
+	name := "mls-go-server"
+	if runtime.GOOS == "windows" {
+		// Windows runs a file only if its name ends in .exe.
+		name += ".exe"
+	}
+	bin := filepath.Join(t.TempDir(), name)
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
