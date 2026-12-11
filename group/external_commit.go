@@ -63,7 +63,7 @@ func ExternalCommit(
 	if err := validateGroupContextExtensionPayloads(groupInfo.GroupContext.Extensions); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrGroupInfoUnmarshal, err)
 	}
-	if err := checkJoinerSupportsGroupContextExtensions(groupInfo.GroupContext.Extensions); err != nil {
+	if err := checkJoinerSupportsGroupContextExtensions(groupInfo.GroupContext.Extensions, nil); err != nil {
 		return nil, nil, err
 	}
 

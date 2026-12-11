@@ -6,6 +6,7 @@ import (
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
+	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
 	"github.com/thomas-vilte/mls-go/treesync"
@@ -40,9 +41,10 @@ type IdentityEquivalence func(a, b *credentials.Credential) bool
 type JoinOption func(*joinConfig)
 
 type joinConfig struct {
-	resolver    ResumptionContextResolver
-	equivalent  IdentityEquivalence
-	ratchetTree []byte
+	resolver          ResumptionContextResolver
+	equivalent        IdentityEquivalence
+	ratchetTree       []byte
+	extensionHandlers []ExtensionHandler
 }
 
 // WithExternalRatchetTree gives the joiner the group's ratchet tree when the GroupInfo carries no ratchet_tree
@@ -50,6 +52,26 @@ type joinConfig struct {
 // validated the same way: tree hash, leaves, parent hashes and the GroupInfo signature (§12.4.3.1).
 func WithExternalRatchetTree(tree []byte) JoinOption {
 	return func(c *joinConfig) { c.ratchetTree = append([]byte(nil), tree...) }
+}
+
+// WithJoinExtensionHandlers registers application extension handlers on the joined group. A GroupContext
+// extension of a type with a handler counts as supported by the joiner (RFC 9420 §13.4), and the handlers validate
+// the GroupContext before the join succeeds. See Group.SetExtensionHandlers.
+func WithJoinExtensionHandlers(handlers ...ExtensionHandler) JoinOption {
+	return func(c *joinConfig) { c.extensionHandlers = append(c.extensionHandlers, handlers...) }
+}
+
+// hasExtensionHandler reports whether a handler for extension type t was given with WithJoinExtensionHandlers.
+func (c *joinConfig) hasExtensionHandler(t mlsext.ExtensionType) bool {
+	if c == nil {
+		return false
+	}
+	for _, h := range c.extensionHandlers {
+		if h != nil && h.Type() == t {
+			return true
+		}
+	}
+	return false
 }
 
 // WithResumptionContext lets the joiner accept a Welcome with a reinit or branch PSK. Without it such a

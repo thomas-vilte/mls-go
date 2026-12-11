@@ -52,7 +52,12 @@ A Welcome join requires the group's ratchet tree. If its GroupInfo carries the `
 
 Best results come from processing commit messages in delivery order per group.
 
-Application messages may arrive out of order across epochs. The low-level group implementation keeps epoch history to support that case, but only if local state has been preserved.
+Application messages may arrive out of order across epochs. What happens to a message of a past epoch that arrives after the commit that ended that epoch depends on the cache strategy:
+
+- `CacheNone` (the default): the history of past epochs is not stored, because the secrets of an epoch are not kept on disk after a commit leaves it (RFC 9420 §9.2). The message fails with an error that wraps `group.ErrUnknownEpoch`.
+- `CacheAlways`: the group keeps the last five epochs in memory and decrypts the message. The history is lost when the process restarts.
+
+To avoid losing late messages with `CacheNone`, have the delivery service hand out a group's application messages before the commit that ends their epoch.
 
 ## Multiple Devices Per User
 

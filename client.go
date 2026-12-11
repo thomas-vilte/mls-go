@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"sync"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
@@ -75,6 +76,7 @@ type clientConfig struct {
 	credentialHandlers  *CredentialHandlerRegistry
 	proposalPolicies    *ProposalPolicyRegistry
 	resyncPolicy        group.ExternalResyncPolicy
+	extensionHandlers   []group.ExtensionHandler
 	// x509CredErr holds any error produced by WithX509Credential so that
 	// NewClient can surface it rather than silently falling back to Basic credentials.
 	x509CredErr error
@@ -100,6 +102,20 @@ func WithCredentialValidator(v group.CredentialValidator) ClientOption {
 			return
 		}
 		cfg.credentialValidator = v
+	}
+}
+
+// WithExtensionHandler registers an application extension handler (RFC 9420 §13). The Client registers its
+// handlers on every group it creates, joins, branches or loads, and they validate the GroupContext each time: a
+// group whose GroupContext they refuse cannot be created, joined or loaded, and a commit that would change the
+// GroupContext to a value they refuse is rejected. A joiner accepts a GroupContext extension of a type it has a
+// handler for (RFC 9420 §13.4). Handlers are not stored with the group state.
+func WithExtensionHandler(h group.ExtensionHandler) ClientOption {
+	return func(cfg *clientConfig) {
+		if cfg == nil || h == nil {
+			return
+		}
+		cfg.extensionHandlers = append(cfg.extensionHandlers, h)
 	}
 }
 
@@ -158,8 +174,15 @@ type CacheStrategy int
 
 const (
 	// CacheNone reloads group state from storage on every operation.
+	//
+	// The history of past epochs is not part of the stored state: the secrets of an epoch are not kept on disk
+	// after a commit leaves it (RFC 9420 §9.2). An application message of a past epoch that arrives after the
+	// Client processed the next commit therefore fails with group.ErrUnknownEpoch.
 	CacheNone CacheStrategy = iota
 	// CacheAlways keeps loaded group state in memory after the first load.
+	//
+	// The group then keeps the decryption material of the last five epochs in memory, so a late application
+	// message of a recent past epoch can still be decrypted. That history is lost when the process restarts.
 	CacheAlways
 )
 
@@ -355,6 +378,10 @@ var ErrRatchetTreeUnmarshal = group.ErrRatchetTreeUnmarshal
 // ErrRequiredExtensionMissing is re-exported for programmatic error checking.
 var ErrRequiredExtensionMissing = group.ErrRequiredExtensionMissing
 
+// ErrExtensionRejected is re-exported for programmatic error checking. It is returned when a handler
+// registered with WithExtensionHandler refuses the GroupContext of a group being created, joined or loaded.
+var ErrExtensionRejected = group.ErrExtensionRejected
+
 // ErrJoinerLeafNotFound is re-exported for programmatic error checking.
 var ErrJoinerLeafNotFound = group.ErrJoinerLeafNotFound
 
@@ -486,6 +513,7 @@ type Client struct {
 	credentialHandlers *CredentialHandlerRegistry
 	proposalPolicies   *ProposalPolicyRegistry
 	resyncPolicy       group.ExternalResyncPolicy
+	extensionHandlers  []group.ExtensionHandler
 	paddingSize        int
 	cacheStrategy      CacheStrategy
 
@@ -599,6 +627,7 @@ func NewClient(identity []byte, cs ciphersuite.CipherSuite, opts ...ClientOption
 		events:             cfg.eventHandler,
 		paddingSize:        cfg.paddingSize,
 		resyncPolicy:       cfg.resyncPolicy,
+		extensionHandlers:  cfg.extensionHandlers,
 		cacheStrategy:      cfg.cacheStrategy,
 		logger:             logger,
 		pendingKPs:         make(map[string]*pendingEntry),
@@ -663,7 +692,9 @@ func (c *Client) CreateGroup(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating group: %w", err)
 	}
-	c.configureGroup(g)
+	if err := c.configureGroup(ctx, g); err != nil {
+		return nil, err
+	}
 	if err := c.saveNewGroup(ctx, g); err != nil {
 		return nil, err
 	}
@@ -696,7 +727,9 @@ func (c *Client) CreateGroupWithExtensions(ctx context.Context, groupIDBytes, ke
 	if err != nil {
 		return nil, fmt.Errorf("creating group with extensions: %w", err)
 	}
-	c.configureGroup(g)
+	if err := c.configureGroup(ctx, g); err != nil {
+		return nil, err
+	}
 	if err := c.saveNewGroup(ctx, g); err != nil {
 		return nil, err
 	}
@@ -856,9 +889,7 @@ func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, ext
 	// The Welcome is processed on a copy of the pending key packages, without holding mu. joinMu keeps other
 	// joins from taking one of them meanwhile, and the match is removed only once the group is stored.
 	pendingKPs := make(map[string]*pendingEntry, len(c.pendingKPs))
-	for key, pe := range c.pendingKPs {
-		pendingKPs[key] = pe
-	}
+	maps.Copy(pendingKPs, c.pendingKPs)
 	c.mu.Unlock()
 
 	welcome, err := parseWelcomeBytes(welcomeBytes)
@@ -867,6 +898,11 @@ func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, ext
 	}
 
 	opts := []group.JoinOption{group.WithResumptionContext(c.resumptionContextResolver(ctx))}
+	if len(c.extensionHandlers) > 0 {
+		// The handlers make their extension types supported for the joiner (RFC 9420 §13.4) and validate the
+		// GroupContext before the join succeeds.
+		opts = append(opts, group.WithJoinExtensionHandlers(c.extensionHandlers...))
+	}
 	if len(ratchetTree) > 0 {
 		opts = append(opts, group.WithExternalRatchetTree(ratchetTree))
 	}
@@ -879,7 +915,8 @@ func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, ext
 			// Preserve resumption and ratchet tree errors from the matching KeyPackage.
 			if joinMatchErr == nil && (errors.Is(joinErr, group.ErrWelcomeInvalidPSK) ||
 				errors.Is(joinErr, group.ErrRatchetTreeMissing) || errors.Is(joinErr, group.ErrRatchetTreeUnmarshal) ||
-				errors.Is(joinErr, group.ErrTreeHashMismatch)) {
+				errors.Is(joinErr, group.ErrTreeHashMismatch) || errors.Is(joinErr, group.ErrExtensionRejected) ||
+				errors.Is(joinErr, group.ErrRequiredExtensionMissing)) {
 				joinMatchErr = joinErr
 			}
 			continue
@@ -888,7 +925,10 @@ func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, ext
 			joinMatchErr = err
 			continue
 		}
-		c.configureGroup(g)
+		if err := c.configureGroup(ctx, g); err != nil {
+			joinMatchErr = err
+			continue
+		}
 		joinedGroup = g
 		matchKey = key
 		break
@@ -1713,7 +1753,9 @@ func (c *Client) deriveBranchLocked(ctx context.Context, oldGroup *group.Group, 
 	if err != nil {
 		return nil, fmt.Errorf("branching group: %w", err)
 	}
-	c.configureGroup(branchGroup)
+	if err := c.configureGroup(ctx, branchGroup); err != nil {
+		return nil, err
+	}
 	return branchGroup, nil
 }
 
@@ -1769,7 +1811,9 @@ func (c *Client) ExternalJoin(ctx context.Context, groupInfoBytes []byte) (group
 	if err := c.validateGroupMembers(ctx, g); err != nil {
 		return nil, nil, err
 	}
-	c.configureGroup(g)
+	if err := c.configureGroup(ctx, g); err != nil {
+		return nil, nil, err
+	}
 	if err := c.saveNewGroup(ctx, g); err != nil {
 		return nil, nil, err
 	}
@@ -1839,7 +1883,9 @@ func (c *Client) loadGroupEntry(ctx context.Context, groupIDBytes []byte, entry 
 		return nil, ErrEmptyGroupID
 	}
 	if c.cacheStrategy == CacheAlways && entry.group != nil {
-		c.configureGroup(entry.group)
+		if err := c.configureGroup(ctx, entry.group); err != nil {
+			return nil, fmt.Errorf("loading group %x: %w", groupIDBytes, err)
+		}
 		return entry.group, nil
 	}
 	groupID := group.NewGroupID(cloneBytes(groupIDBytes))
@@ -1860,19 +1906,24 @@ func (c *Client) loadGroupEntry(ctx context.Context, groupIDBytes []byte, entry 
 		return nil, fmt.Errorf("%w: stored state is for group %x, requested group %x",
 			errStateGroupMismatch, g.ID().AsSlice(), groupIDBytes)
 	}
-	c.configureGroup(g)
+	// The settings are not part of the stored state, so they are applied again on every load. A state whose
+	// GroupContext the extension handlers refuse is not used.
+	if err := c.configureGroup(ctx, g); err != nil {
+		return nil, fmt.Errorf("loading group %x: %w", groupIDBytes, err)
+	}
 	if c.cacheStrategy == CacheAlways {
 		entry.group = g
 	}
 	return g, nil
 }
 
-// configureGroup applies the Client's group settings to g: the padding size and the external resync policy.
-// Neither is part of the stored state, so it runs every time the Client creates, joins, branches or loads a
-// group.
-func (c *Client) configureGroup(g *group.Group) {
+// configureGroup applies the Client's group settings to g: the padding size, the external resync policy and the
+// application extension handlers. None of them is part of the stored state, so it runs every time the Client
+// creates, joins, branches or loads a group. It fails when the handlers refuse g's GroupContext.
+func (c *Client) configureGroup(ctx context.Context, g *group.Group) error {
 	g.SetPaddingSize(c.paddingSize)
 	g.SetExternalResyncPolicy(c.resyncPolicy)
+	return g.SetExtensionHandlers(ctx, c.extensionHandlers...)
 }
 
 // lockGroup locks the entry for groupID and loads its group. Every operation that

@@ -63,21 +63,24 @@
 //
 // # Extensibility Hooks
 //
-// The Client supports three pluggable hooks for application policy:
+// The Client supports four pluggable hooks for application policy:
 //
 //	mls.NewClient(identity, cs,
-//	    // 1. Custom credential handlers (RFC 9420 §5.3):
+//	    // 1. Custom GroupContext extension types (RFC 9420 §13):
+//	    mls.WithExtensionHandler(myExtension{}),
+//
+//	    // 2. Custom credential handlers (RFC 9420 §5.3):
 //	    mls.WithCredentialHandler(0xFF01, myVCHandler{}),
 //
-//	    // 2. Proposal policy (membership rules beyond the RFC):
+//	    // 3. Proposal policy (membership rules beyond the RFC):
 //	    mls.WithProposalPolicy(adminOnlyRemovePolicy{}),
 //
-//	    // 3. Control replacement of members through external commits (RFC 9420 §12.4.3.2):
+//	    // 4. Control replacement of members through external commits (RFC 9420 §12.4.3.2):
 //	    mls.WithExternalResyncPolicy(refuseExternalResync),
 //	)
 //
-// The Client applies the resync policy to groups it creates, joins, branches or loads. The application
-// supplies the policy as runtime configuration even when group state comes from storage.
+// The Client applies the extension handlers and the resync policy to groups it creates, joins, branches or
+// loads. The application supplies them as runtime configuration even when group state comes from storage.
 //
 // # Storage
 //

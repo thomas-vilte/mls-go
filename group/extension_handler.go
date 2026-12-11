@@ -3,6 +3,7 @@ package group
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 )
@@ -42,6 +43,27 @@ func (r *ExtensionHandlerRegistry) Get(t mlsext.ExtensionType) ExtensionHandler 
 		return nil
 	}
 	return r.handlers[t]
+}
+
+// SetExtensionHandlers registers application extension handlers on g, replacing the ones it had, and validates
+// g's current GroupContext with them. Handlers are not part of the saved state, so a group created by
+// JoinFromWelcome, ExternalCommit or UnmarshalGroupState needs them registered again; the Client does it every
+// time it creates, joins, branches or loads a group (mls.WithExtensionHandler). If the handlers refuse the
+// current GroupContext, they are not set and the error is returned: a caller that loads a state its handlers
+// refuse should not use the group. Without handlers, SetExtensionHandlers does nothing.
+func (g *Group) SetExtensionHandlers(ctx context.Context, handlers ...ExtensionHandler) error {
+	if len(handlers) == 0 {
+		return nil
+	}
+	reg := NewExtensionHandlerRegistry()
+	for _, h := range handlers {
+		reg.Register(h)
+	}
+	if err := reg.ValidateAll(ctx, g.groupContext); err != nil {
+		return fmt.Errorf("validating custom group context extensions: %w: %w", ErrExtensionRejected, err)
+	}
+	g.extensionHandlers = reg
+	return nil
 }
 
 // ValidateAll validates all registered extensions in the given context.

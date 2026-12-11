@@ -621,6 +621,12 @@ func NewGroup(
 		externalResyncPolicy:  cfg.externalResyncPolicy,
 	}
 
+	// The handlers registered with WithExtensionHandler validate the GroupContext the group starts with, as they
+	// validate every later one.
+	if err := group.extensionHandlers.ValidateAll(context.Background(), group.groupContext); err != nil {
+		return nil, fmt.Errorf("validating custom group context extensions: %w: %w", ErrExtensionRejected, err)
+	}
+
 	// Initialize secret tree
 	group.secretTree, err = secrettree.NewTree(epochSecrets.EncryptionSecret, 1, group.cipherSuite)
 	if err != nil {
@@ -2544,7 +2550,7 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 
 	if hasGroupContextExtensions && g.extensionHandlers != nil {
 		if err := g.extensionHandlers.ValidateAll(context.Background(), g.groupContext); err != nil {
-			return fmt.Errorf("validating custom group context extensions: %w", err)
+			return fmt.Errorf("validating custom group context extensions: %w: %w", ErrExtensionRejected, err)
 		}
 	}
 
@@ -3633,6 +3639,9 @@ func NewGroupFromReInit(
 		extensionHandlers:     cfg.extensionHandlers,
 		credentialValidator:   cfg.credentialValidator,
 		externalResyncPolicy:  cfg.externalResyncPolicy,
+	}
+	if err := group.extensionHandlers.ValidateAll(context.Background(), group.groupContext); err != nil {
+		return nil, fmt.Errorf("validating custom group context extensions: %w: %w", ErrExtensionRejected, err)
 	}
 	group.secretTree, err = secrettree.NewTree(epochSecrets.EncryptionSecret, ratchetTree.NumLeaves, cs)
 	if err != nil {
