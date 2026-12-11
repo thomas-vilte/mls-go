@@ -1,0 +1,56 @@
+name: OSS Scanner image
+
+# Builds .oss-scanner/Dockerfile, the image Anthropic's OSS Scanner uses to
+# audit this repository, and runs the tests inside it with no network, the
+# way the scanner runs. A broken image would otherwise only show up as a
+# build failure email from the scanner.
+#
+# Not a required check, so the paths filter is safe. Runs weekly too, because
+# the base image and the module downloads can change without a commit here.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.oss-scanner/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'interop/server/go.mod'
+      - 'interop/server/go.sum'
+      - 'interop/testrunner/go.mod'
+      - 'interop/testrunner/go.sum'
+      - '.github/workflows/oss-scanner.yml'
+  push:
+    branches: [main]
+    paths:
+      - '.oss-scanner/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'interop/server/go.mod'
+      - 'interop/server/go.sum'
+      - 'interop/testrunner/go.mod'
+      - 'interop/testrunner/go.sum'
+      - '.github/workflows/oss-scanner.yml'
+  schedule:
+    - cron: '0 5 * * 1' # weekly on Monday at 05:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build and test offline
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the scanner image
+        run: docker build -f .oss-scanner/Dockerfile -t mls-go-oss-scanner .
+
+      - name: Run the tests with no network
+        run: |
+          docker run --rm --network none \
+            -e GOPROXY=off -e GOSUMDB=off -e GOFLAGS=-mod=readonly \
+            mls-go-oss-scanner \
+            sh -c 'cd /src && go test -count=1 ./... && go test -count=1 -tags diagnostics ./... && cd interop/server && go build ./...'
