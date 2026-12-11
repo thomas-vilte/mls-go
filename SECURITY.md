@@ -2,15 +2,12 @@
 
 ## Supported versions
 
-| Version | Supported |
-|---------|-----------|
-| 1.3.x   | ✅        |
-| 1.2.x   | ❌        |
-| 1.1.x   | ❌        |
-| 1.0.x   | ❌        |
-| < 1.0.0 | ❌        |
+| Version          | Supported |
+|------------------|-----------|
+| Latest release   | Yes       |
+| Earlier releases | No        |
 
-Security fixes go into the latest minor version only.
+Security fixes go into the latest release only. Upgrade to it to receive them; `CHANGELOG.md` lists the breaking changes of each release.
 
 ## Reporting a vulnerability
 
@@ -22,12 +19,15 @@ Include a description of the issue, steps to reproduce, and the potential impact
 
 ## Current limitations
 
-These are known gaps, not vulnerabilities. They are documented here because the project is still pre-1.0 and these edges matter:
+These are known gaps, not vulnerabilities. They are documented here because these edges matter:
 
 - Secret zeroing in Go is best-effort. mls-go overwrites sensitive byte slices and uses `runtime.KeepAlive()` / `SecureZero()` patterns to reduce dead-store elimination, but the Go runtime may still copy or move data before zeroing. This means in-memory secret erasure is a mitigation, not a hard guarantee equivalent to `mlock`-backed secure memory.
-- `NewGroupFromReInit` still needs a tighter review of its `joiner_secret` derivation path
-- `new_member_proposal` PublicMessages do not yet verify the outer message signature independently
-- Application message padding defaults to zero unless `Group.PaddingSize` is configured explicitly
+- Application message padding defaults to zero. Padding is optional in RFC 9420 §15.1, and a non-zero default would change the size of every message of groups that do not configure it. Applications that need to hide message lengths must set a padding size with `mls.WithPaddingSize` (Client), or `group.WithPaddingSize` or `Group.SetPaddingSize` (Group)
+- With `BasicCredential`, the identity is only a name. An external commit may remove a member whose credential has the same identity as the joiner's (RFC 9420 §12.4.3.2), so anyone who can present that identity can take the member's place. Restrict it with `mls.WithExternalResyncPolicy`, a credential validator or a proposal policy, or use X.509 credentials
+- The resumption secrets of the last five epochs stay in memory and in the stored state, because a branch or a reinit names them later (RFC 9420 §8.6). Older ones are erased
+- `storage.EncryptedStore` does not detect a rollback to an older valid state of the same group. Blobs written by v1.6.0 and earlier are not bound to their group until they are saved again, unless `storage.WithRejectLegacyBlobs()` is used
+- ECDSA signatures are malleable: `(r, s)` and `(r, n-s)` both verify. A KeyPackage, LeafNode or proposal re-signed with the other `s` keeps a valid signature but has other bytes, so its `KeyPackageRef` or `ProposalRef` changes. Other implementations do not normalize `s`, so refusing one of the forms would break interoperability. Do not treat a reference as proof that the signer produced exactly those bytes; the signature key of the leaf is the identity
+- Cipher suite 5 (`MLS_256_DHKEMP521_AES256GCM`, P-521) is implemented and tested, but the interop tests (`docker/run-interop.sh`) run suites 1, 2 and 3 by default. Treat suite 5 as unverified against other implementations
 - `LeaveGroup` in the high-level `Client` returns a signed Remove proposal for the caller's own leaf and deletes the local state. The leave takes effect only when another member commits that proposal; until then the leaver's leaf stays in the ratchet tree. `RemoveMember` refuses the caller's own identity, because a Commit cannot remove its own committer (RFC 9420 §12.2).
 
 Recent fixes:
@@ -51,6 +51,19 @@ Recent fixes:
 - **Welcome join**: every non-blank LeafNode in the received ratchet_tree is structurally validated; `unmerged_leaves` entries are checked for validity and subtree containment; missing PSK store or missing PSK entry returns an explicit error instead of silently failing
 - **RFC 9420 §9.2 / §15.2**: per-generation replay protection — `MarkGenerationUsed` tracks processed generations per sender; duplicate generation numbers are rejected with an explicit error
 - **RFC 9420 §13.4**: joining a group via Welcome now verifies that mls-go supports every extension present in the GroupContext; unsupported extensions cause the join to fail rather than silently proceeding with unknown group semantics
+- **RFC 9420 §6.1**: the outer signature of a `new_member_proposal` PublicMessage is verified with the signature key of the KeyPackage in its Add
+
+Fixed after v1.6.0 (see `CHANGELOG.md` for the details and the breaking changes):
+
+- **RFC 9420 §8, §11**: the epoch 0 secrets of a new group come from a fresh random `epoch_secret`, and those of a group created from a ReInit from a fresh `init_secret` mixed with the reinit PSK, so they cannot be computed from public data; epoch 0 has a confirmation tag
+- **RFC 9420 §9.2**: the secrets of a past epoch are erased after a commit, a sender deletes the secrets of each message it sends, a member that leaves or is removed deletes its state and keys, and a derivation from an erased secret fails
+- **RFC 9420 §12.4.2**: a rejected Commit leaves the group unchanged
+- **RFC 9420 §12.2, §12.4**: the proposal list and UpdatePath rules are enforced when a Commit is built and when it is received; an external Commit may only remove a member with the joiner's identity
+- **RFC 9420 §12.4.3.1**: a joiner requires the ratchet tree, validates its structure and parent hashes, and checks the path keys it derives; reinit and branch Welcomes are checked against the old group
+- **RFC 9420 §12.4.3**: a Client refuses a group ID it already uses
+- **RFC 9420 §6**: public messages are checked against the group and epoch, the sender leaf of a PrivateMessage is tied to its keys, and consumed generations cannot be replayed
+- **Restored state**: a saved state is checked against its tree, secrets and members before it is used, and `storage.EncryptedStore` binds each blob to its group ID
+- **Denial of service**: a ratchet jump is capped before the AEAD is checked, tree sizes and leaf indexes are bounded before allocation, message bodies are scanned in linear time, and parent hash verification no longer clones the tree per leaf
 
 These limitations do not break the normal encrypted group flow, but they do reduce assurance on specific edge cases.
 
@@ -172,6 +185,8 @@ No custom crypto implementations. All primitives come from audited libraries.
 - Do not persist raw `MarshalState()` output in plaintext; wrap your `GroupStorage` with `storage.NewEncryptedStore(...)` or encrypt state externally
 - Prefer `storage/file` or your own durable `GroupStorage` implementation over the default in-memory store for any non-test deployment
 - Call `SelfUpdate` periodically if your application expects long-lived memberships and wants fresh leaf encryption keys
+- With `BasicCredential`, set an external resync policy or a credential validator (see Current limitations)
+- Set a padding size if message lengths must stay hidden from the Delivery Service
 - Keep the full local group state durable; if you lose it, you cannot safely continue decrypting future epochs for that device
 - Treat each persisted group state as highly sensitive secret material: it includes epoch secrets, tree state, and enough data to continue as that member
 - No external security audit has been performed. For applications handling highly sensitive data, consider commissioning an audit before deploying.
