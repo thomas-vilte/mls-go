@@ -1,6 +1,7 @@
 package group
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/keypackages"
+	"github.com/thomas-vilte/mls-go/schedule"
 	"github.com/thomas-vilte/mls-go/treesync"
 )
 
@@ -716,5 +718,155 @@ func TestExternalSenderCannotSendUpdateProposal(t *testing.T) {
 	err := pf.validateSingleProposal(fp, nil, nil)
 	if err == nil {
 		t.Fatal("expected external update proposal to be rejected")
+	}
+}
+
+func TestProposalFilterUsesFullPSKID(t *testing.T) {
+	g, _ := createTestGroup(t)
+	pf := NewProposalFilter(g.groupContext, g.ownLeafIndex, g.members, g.cipherSuite, g.ratchetTree)
+	pskID := []byte("external")
+	nonce := bytes.Repeat([]byte{1}, g.cipherSuite.HashLength())
+	first := NewPreSharedKeyProposal(uint8(schedule.PskTypeExternal), pskID)
+	first.PreSharedKey.PskID.Nonce = nonce
+	second := NewPreSharedKeyProposal(uint8(schedule.PskTypeExternal), pskID)
+	second.PreSharedKey.PskID.Nonce = bytes.Repeat([]byte{2}, g.cipherSuite.HashLength())
+
+	t.Run("distinct nonces", func(t *testing.T) {
+		proposals := []FilteredProposal{{Proposal: first}, {Proposal: second}}
+		if _, err := pf.FilterAndValidateProposals(proposals, nil); err != nil {
+			t.Fatalf("validating distinct PSK IDs: %v", err)
+		}
+	})
+	t.Run("distinct resumption usages", func(t *testing.T) {
+		groupID := []byte("parent")
+		application := NewResumptionPSKProposal(groupID, 1, nonce)
+		branch := NewBranchPSKProposal(groupID, 1, nonce)
+		proposals := []FilteredProposal{{Proposal: application}, {Proposal: branch}}
+		if err := pf.checkDuplicates(proposals); err != nil {
+			t.Fatalf("checking distinct PSK IDs: %v", err)
+		}
+	})
+	t.Run("identical IDs", func(t *testing.T) {
+		duplicate := NewPreSharedKeyProposal(uint8(schedule.PskTypeExternal), bytes.Clone(pskID))
+		duplicate.PreSharedKey.PskID.Nonce = bytes.Clone(nonce)
+		proposals := []FilteredProposal{{Proposal: first}, {Proposal: duplicate}}
+		if _, err := pf.FilterAndValidateProposals(proposals, nil); !errors.Is(err, ErrInvalidProposal) {
+			t.Fatalf("validating duplicate PSK IDs: got %v, want ErrInvalidProposal", err)
+		}
+	})
+}
+
+func TestFilterProposalsForCommitSelectsPSKs(t *testing.T) {
+	t.Run("unavailable PSK leaves ReInit eligible", func(t *testing.T) {
+		g, _ := createTestGroup(t)
+		psk := NewPreSharedKeyProposal(uint8(schedule.PskTypeExternal), []byte("unavailable"))
+		psk.PreSharedKey.PskID.Nonce = bytes.Repeat([]byte{1}, g.cipherSuite.HashLength())
+		reinit := NewReInitProposal([]byte("successor"), keypackages.MLS10, keypackages.MLS128DHKEMP256, nil)
+		g.proposals.AddProposal(reinit, g.ownLeafIndex)
+		g.proposals.AddProposalWithRef(psk, g.ownLeafIndex, []byte("unavailable-psk-ref"))
+
+		got, err := g.FilterProposalsForCommit(nil)
+		if err != nil {
+			t.Fatalf("FilterProposalsForCommit: %v", err)
+		}
+		if len(got) != 1 || got[0].Proposal != reinit {
+			t.Fatalf("got %v, want only the ReInit proposal", got)
+		}
+	})
+	t.Run("duplicate PSKs retain the first proposal", func(t *testing.T) {
+		g, _ := createTestGroup(t)
+		id := []byte("available")
+		psk := NewPreSharedKeyProposal(uint8(schedule.PskTypeExternal), id)
+		psk.PreSharedKey.PskID.Nonce = bytes.Repeat([]byte{1}, g.cipherSuite.HashLength())
+		store := newMapPSKStore()
+		store.m[string(id)] = bytes.Repeat([]byte{2}, g.cipherSuite.HashLength())
+		g.PSKStore = store
+		firstRef := []byte("first")
+		g.proposals.AddProposalWithRef(psk, g.ownLeafIndex, firstRef)
+		g.proposals.AddProposalWithRef(psk, g.ownLeafIndex, []byte("second"))
+
+		got, err := g.FilterProposalsForCommit(nil)
+		if err != nil {
+			t.Fatalf("FilterProposalsForCommit: %v", err)
+		}
+		if len(got) != 1 || !bytes.Equal(got[0].Ref, firstRef) {
+			t.Fatalf("got %v, want only the first proposal", got)
+		}
+	})
+}
+
+// TestUpdateAndRemoveOfTheSameLeafMakeTheListInvalid checks that a list with an Update and a Remove of
+// the same leaf is refused in either order, and that a committer holding both leaves the Update out
+// and commits the Remove, which a receiver accepts (RFC 9420 §12.2). The committer used to send
+// both, in a Commit that conforming members reject.
+func TestUpdateAndRemoveOfTheSameLeafMakeTheListInvalid(t *testing.T) {
+	m := newUpdateProposalTestMembers(t)
+	bobLeaf := m.bobGroup.ownLeafIndex
+	update := deliverSignedUpdateProposal(t, m.bobGroup, m.bob, m.aliceGroup, m.charlieGroup)
+
+	pf := NewProposalFilter(m.charlieGroup.groupContext, m.charlieGroup.ownLeafIndex, m.charlieGroup.members, m.charlieGroup.cipherSuite, m.charlieGroup.ratchetTree)
+	for name, list := range map[string][]FilteredProposal{
+		"Update first": {{Proposal: update, Sender: bobLeaf}, {Proposal: NewRemoveProposal(bobLeaf), Sender: 0}},
+		"Remove first": {{Proposal: NewRemoveProposal(bobLeaf), Sender: 0}, {Proposal: update, Sender: bobLeaf}},
+	} {
+		if _, err := pf.FilterAndValidateProposals(list, nil); !errors.Is(err, ErrInvalidProposal) {
+			t.Errorf("%s: got %v, want ErrInvalidProposal", name, err)
+		}
+	}
+
+	if _, err := m.aliceGroup.RemoveMember(bobLeaf); err != nil {
+		t.Fatalf("RemoveMember(bob): %v", err)
+	}
+	sc, err := m.aliceGroup.Commit(m.alice.sigPriv, m.alice.sigPub, nil)
+	if err != nil {
+		t.Fatalf("Commit with bob's Update and Remove stored: %v", err)
+	}
+	removes := 0
+	for _, p := range sc.proposals {
+		switch p.Type {
+		case ProposalTypeUpdate:
+			t.Error("the Commit carries bob's Update together with his Remove")
+		case ProposalTypeRemove:
+			removes++
+		}
+	}
+	if removes != 1 {
+		t.Errorf("the Commit carries %d Remove proposals, want 1", removes)
+	}
+	if err := receiveCommit(m.charlieGroup, m.aliceGroup, sc); err != nil {
+		t.Fatalf("charlie receiving the Commit: %v", err)
+	}
+}
+
+// TestOnlyOneGroupContextExtensionsProposalPerList checks that a list with two GroupContextExtensions
+// proposals is refused, and that a committer holding two commits only the most recent one, which a
+// receiver accepts (RFC 9420 §12.2). Both used to be committed, and the last one applied.
+func TestOnlyOneGroupContextExtensionsProposalPerList(t *testing.T) {
+	m := newUpdateProposalTestMembers(t)
+	first := &Proposal{Type: ProposalTypeGroupContextExtensions, GroupContextExtensions: &ContextExtensionsProposal{Extensions: []Extension{}}}
+	second := &Proposal{Type: ProposalTypeGroupContextExtensions, GroupContextExtensions: &ContextExtensionsProposal{Extensions: m.aliceGroup.groupContext.Extensions}}
+
+	pf := NewProposalFilter(m.bobGroup.groupContext, m.bobGroup.ownLeafIndex, m.bobGroup.members, m.bobGroup.cipherSuite, m.bobGroup.ratchetTree)
+	if _, err := pf.FilterAndValidateProposals([]FilteredProposal{{Proposal: first, Sender: 0}, {Proposal: second, Sender: 0}}, nil); !errors.Is(err, ErrInvalidProposal) {
+		t.Errorf("list with two GroupContextExtensions proposals: got %v, want ErrInvalidProposal", err)
+	}
+
+	m.aliceGroup.proposals.AddProposal(first, 0)
+	m.aliceGroup.proposals.AddProposal(second, 0)
+	sc, err := m.aliceGroup.Commit(m.alice.sigPriv, m.alice.sigPub, nil)
+	if err != nil {
+		t.Fatalf("Commit with two GroupContextExtensions proposals stored: %v", err)
+	}
+	var committed []*Proposal
+	for _, p := range sc.proposals {
+		if p.Type == ProposalTypeGroupContextExtensions {
+			committed = append(committed, p)
+		}
+	}
+	if len(committed) != 1 || committed[0] != second {
+		t.Fatalf("the Commit carries %d GroupContextExtensions proposals, want only the most recent one", len(committed))
+	}
+	if err := receiveCommit(m.bobGroup, m.aliceGroup, sc); err != nil {
+		t.Fatalf("bob receiving the Commit: %v", err)
 	}
 }

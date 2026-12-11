@@ -5,9 +5,11 @@ package group
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
+	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/internal/tls"
@@ -333,4 +335,108 @@ func TestExternalSendersRejectReservedCredentialType(t *testing.T) {
 	if err == nil {
 		t.Errorf("ExternalSenders with credential_type 0 accepted (senders=%d)", len(ext.Senders))
 	}
+}
+
+// TestUpdateProposalCredentialBindingAtReceipt checks certificate/signature-key binding when a signed Update proposal is received.
+func TestUpdateProposalCredentialBindingAtReceipt(t *testing.T) {
+	signedUpdate := func(t *testing.T, mismatched bool) (aliceGroup *Group, pm *framing.PublicMessage) {
+		t.Helper()
+		var bobGroup *Group
+		var bob *testUser
+		aliceGroup, bobGroup, _, bob = newCredentialBindingTestGroups(t)
+		if mismatched {
+			leaf := bobGroup.ratchetTree.GetLeaf(treesync.LeafIndex(bobGroup.ownLeafIndex))
+			if leaf == nil || leaf.LeafData == nil {
+				t.Fatal("bob's own leaf is missing")
+			}
+			// SelfUpdate copies the credential of the current leaf into the new LeafNode.
+			leaf.LeafData.Credential = credentials.NewX509Credential([][]byte{newCredentialBindingTestCertificate(t, newCredentialBindingTestKey(t))})
+		}
+		update, err := bobGroup.SelfUpdate(bob.sigPriv)
+		if err != nil {
+			t.Fatalf("SelfUpdate(bob): %v", err)
+		}
+		raw, err := bobGroup.SignProposalAsPublicMessage(update, bob.sigPriv)
+		if err != nil {
+			t.Fatalf("SignProposalAsPublicMessage(bob): %v", err)
+		}
+		mlsMsg, err := framing.UnmarshalMLSMessage(raw)
+		if err != nil {
+			t.Fatalf("UnmarshalMLSMessage: %v", err)
+		}
+		pub, ok := mlsMsg.AsPublic()
+		if !ok {
+			t.Fatal("bob's Update is not a PublicMessage")
+		}
+		return aliceGroup, pub
+	}
+
+	t.Run("control_matching_certificate", func(t *testing.T) {
+		aliceGroup, pm := signedUpdate(t, false)
+		if err := aliceGroup.ProcessPublicMessage(pm); err != nil {
+			t.Fatalf("alice.ProcessPublicMessage(bob's Update, matching certificate): %v", err)
+		}
+	})
+	t.Run("attack_certificate_of_other_key", func(t *testing.T) {
+		aliceGroup, pm := signedUpdate(t, true)
+		err := aliceGroup.ProcessPublicMessage(pm)
+		if err == nil || !strings.Contains(err.Error(), credentialBindingMismatchText) {
+			t.Errorf("alice.ProcessPublicMessage(bob's Update with a certificate of another key): err = %v, want the X.509 binding rejection", err)
+		}
+	})
+}
+
+// TestExternalResyncReusesOwnLeaf checks the external-commit variant of a commit that removes its own
+// old leaf. Alice resyncs from Bob's GroupInfo and removes her own old leaf 0; the joiner takes leaf 0 again.
+// The receivers pass sender index 0, so the rule that a commit does not remove its committer sees committer 0 and
+// Removed 0 on this path. A valid resync must still be accepted, and a copy with a flipped confirmation_tag must
+// leave the receiver unchanged.
+func TestExternalResyncReusesOwnLeaf(t *testing.T) {
+	alice := newDiagnosticMember(t, "Alice")
+	bob := newDiagnosticMember(t, "Bob")
+	charlie := newDiagnosticMember(t, "Charlie")
+	ag := createDiagnosticGroup(t, alice)
+	for _, u := range []diagnosticMember{bob, charlie} {
+		if _, err := ag.AddMember(u.kp); err != nil {
+			t.Fatalf("AddMember(%s): %v", u.name, err)
+		}
+	}
+	joined := commitAndJoin(t, ag, alice, bob, charlie)
+	bg, cg := joined[0], joined[1]
+
+	gi, err := bg.GetGroupInfo(bob.sig)
+	if err != nil {
+		t.Fatalf("GetGroupInfo(bob): %v", err)
+	}
+	zero := LeafNodeIndex(0)
+	ng, staged, err := ExternalCommit(gi, ciphersuite.MLS128DHKEMP256, alice.sig, alice.sig.PublicKey(), &zero, alice.kp.LeafNode.Credential)
+	if err != nil {
+		t.Fatalf("ExternalCommit(alice resync removing leaf 0): %v", err)
+	}
+	ac := staged.AuthenticatedContent()
+	if ng.ownLeafIndex != 0 {
+		t.Fatalf("resynced Alice is at leaf %d, want 0 (the leftmost blank leaf after her Remove)", ng.ownLeafIndex)
+	}
+
+	tampered := *ac
+	tampered.Auth.ConfirmationTag = append([]byte(nil), ac.Auth.ConfirmationTag...)
+	tampered.Auth.ConfirmationTag[0] ^= 0x01
+	before := groupStateFingerprint(t, cg)
+	if err := cg.ProcessReceivedCommit(&tampered, treesync.LeafIndex(0), cg.MyLeafEncryptionKey()); err == nil {
+		t.Fatal("external commit with a flipped confirmation_tag was accepted")
+	}
+	if after := groupStateFingerprint(t, cg); after != before {
+		t.Errorf("rejected external commit changed Charlie's state:\nbefore: %s\nafter:  %s", before, after)
+	}
+
+	if err := bg.ProcessReceivedCommit(ac, treesync.LeafIndex(0), bg.MyLeafEncryptionKey()); err != nil {
+		t.Fatalf("Bob refused Alice's resync that reuses leaf 0: %v", err)
+	}
+	if err := cg.ProcessReceivedCommit(ac, treesync.LeafIndex(0), cg.MyLeafEncryptionKey()); err != nil {
+		t.Fatalf("Charlie refused Alice's resync that reuses leaf 0: %v", err)
+	}
+	assertDiagnosticExportEqual(t, ng, bg)
+	assertDiagnosticExportEqual(t, ng, cg)
+	exchangeMessages(t, ng, alice, bg, bob)
+	exchangeMessages(t, ng, alice, cg, charlie)
 }
