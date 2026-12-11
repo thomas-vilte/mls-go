@@ -30,7 +30,14 @@ func TestDevImageBuildsFromTheMountedSource(t *testing.T) {
 	if !strings.Contains(string(dockerfile), "cd "+mount+"/interop/server ") {
 		t.Errorf("Dockerfile.mls-go-dev does not build from %s/interop/server, where the repository is mounted", mount)
 	}
-	if !strings.Contains(string(dockerfile), "WORKDIR "+mount+"\n") {
+	// Compare whole lines: a checkout with CRLF line endings must not make the check fail.
+	workdir := false
+	for _, line := range strings.Split(string(dockerfile), "\n") {
+		if strings.TrimSpace(line) == "WORKDIR "+mount {
+			workdir = true
+		}
+	}
+	if !workdir {
 		t.Errorf("Dockerfile.mls-go-dev WORKDIR is not the mount target %s", mount)
 	}
 }
