@@ -1,0 +1,6 @@
+# Security problems are reported in private, as SECURITY.md says: there is no public issue form for them.
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability (private)
+    url: https://github.com/thomas-vilte/mls-go/security/policy
+    about: Do not open a public issue for a security bug. Follow SECURITY.md to report it in private.

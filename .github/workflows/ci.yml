@@ -125,6 +125,28 @@ jobs:
           args: --timeout=5m
           working-directory: ${{ matrix.module }}
 
+  vulncheck:
+    name: Vulnerability check (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [., interop/server, interop/testrunner]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: true
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+
+      # govulncheck reports only the vulnerabilities that the code can reach. The nested modules
+      # are checked too, because they pull in x/net and grpc.
+      - name: govulncheck
+        working-directory: ${{ matrix.module }}
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
   bench:
     name: Performance Benchmarks
     runs-on: ubuntu-latest
