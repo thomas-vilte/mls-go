@@ -51,7 +51,9 @@ type EpochSecrets struct {
 	InitSecret           *ciphersuite.Secret
 }
 
-// Zero securely erases all epoch secrets from memory (SecureZero, forward secrecy).
+// Zero securely erases all epoch secrets from memory (forward secrecy). Each secret is zeroed in place and
+// marked with Secret.Erase, so a caller that kept one of the pointers gets ciphersuite.ErrSecretErased when it
+// tries to derive from it.
 //
 // The method is idempotent and safe to call on nil EpochSecrets or nil fields.
 //
@@ -66,31 +68,31 @@ func (e *EpochSecrets) Zero() {
 		return
 	}
 	if e.SenderDataSecret != nil {
-		e.SenderDataSecret.SecureZero()
+		e.SenderDataSecret.Erase()
 	}
 	if e.EncryptionSecret != nil {
-		e.EncryptionSecret.SecureZero()
+		e.EncryptionSecret.Erase()
 	}
 	if e.ExporterSecret != nil {
-		e.ExporterSecret.SecureZero()
+		e.ExporterSecret.Erase()
 	}
 	if e.AuthenticationSecret != nil {
-		e.AuthenticationSecret.SecureZero()
+		e.AuthenticationSecret.Erase()
 	}
 	if e.ConfirmationKey != nil {
-		e.ConfirmationKey.SecureZero()
+		e.ConfirmationKey.Erase()
 	}
 	if e.MembershipKey != nil {
-		e.MembershipKey.SecureZero()
+		e.MembershipKey.Erase()
 	}
 	if e.ExternalSecret != nil {
-		e.ExternalSecret.SecureZero()
+		e.ExternalSecret.Erase()
 	}
 	if e.ResumptionSecret != nil {
-		e.ResumptionSecret.SecureZero()
+		e.ResumptionSecret.Erase()
 	}
 	if e.InitSecret != nil {
-		e.InitSecret.SecureZero()
+		e.InitSecret.Erase()
 	}
 }
 

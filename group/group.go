@@ -2351,7 +2351,7 @@ func (s *commitSnapshot) discard(g *Group) {
 
 	for epoch, entry := range s.epochHistory {
 		if _, retained := g.epochHistory[epoch]; !retained {
-			entry.SenderDataSecret.SecureZero()
+			entry.SenderDataSecret.Erase()
 			entry.SecretTree.Zero()
 		}
 	}
