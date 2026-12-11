@@ -53,7 +53,7 @@ Recent fixes:
 - **RFC 9420 §13.4**: joining a group via Welcome now verifies that mls-go supports every extension present in the GroupContext; unsupported extensions cause the join to fail rather than silently proceeding with unknown group semantics
 - **RFC 9420 §6.1**: the outer signature of a `new_member_proposal` PublicMessage is verified with the signature key of the KeyPackage in its Add
 
-Fixed after v1.6.0 (see `CHANGELOG.md` for the details and the breaking changes):
+Fixed in v1.7.0 (see `CHANGELOG.md` for the details and the breaking changes):
 
 - **RFC 9420 §8, §11**: the epoch 0 secrets of a new group come from a fresh random `epoch_secret`, and those of a group created from a ReInit from a fresh `init_secret` mixed with the reinit PSK, so they cannot be computed from public data; epoch 0 has a confirmation tag
 - **RFC 9420 §9.2**: the secrets of a past epoch are erased after a commit, a sender deletes the secrets of each message it sends, a member that leaves or is removed deletes its state and keys, and a derivation from an erased secret fails

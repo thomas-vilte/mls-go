@@ -4,7 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.7.0] - 2026-12-11
+
+[v1.7.0]: https://github.com/thomas-vilte/mls-go/compare/v1.6.0...v1.7.0
+
 Most of this release comes from a security review of the library against RFC 9420. The fixes mostly make a member reject input it used to accept, leave the group untouched when it does, or erase secrets it no longer needs. Some of them change the public API or the stored state, so check the breaking changes before upgrading. Numbers in parentheses are pull requests.
+
+This is a minor version even though it breaks compatibility. Most of the breaking changes fix behavior that did not follow RFC 9420 and could not interoperate with other implementations, and only the latest release gets security fixes, so a new major version would have left v1 users on the vulnerable code.
 
 ### Breaking changes
 
