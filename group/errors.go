@@ -192,6 +192,8 @@ var (
 	ErrParentNodeInvalid = errors.New("group: parent node is invalid")
 	// ErrRequiredExtensionMissing is returned when a required extension is not supported.
 	ErrRequiredExtensionMissing = errors.New("group: required extension not supported")
+	// ErrExtensionRejected is returned when an application extension handler refuses a GroupContext.
+	ErrExtensionRejected = errors.New("group: GroupContext refused by an extension handler")
 	// ErrJoinerLeafNotFound is returned when the joiner leaf is not found in the ratchet tree.
 	ErrJoinerLeafNotFound = errors.New("group: joiner leaf not found in ratchet tree")
 

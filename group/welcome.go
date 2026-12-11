@@ -1021,7 +1021,7 @@ func joinFromWelcome(
 	// chooses to advertise — not what the library can process. Decoupling these lets
 	// protocol-specific clients (e.g., Discord DAVE) keep minimal capabilities while still
 	// benefiting from proper join-time extension validation.
-	if err := checkJoinerSupportsGroupContextExtensions(groupContext.Extensions); err != nil {
+	if err := checkJoinerSupportsGroupContextExtensions(groupContext.Extensions, cfg); err != nil {
 		return nil, err
 	}
 
@@ -1199,6 +1199,13 @@ func joinFromWelcome(
 		return nil, fmt.Errorf("initializing secret tree: %w", err)
 	}
 
+	// Application extension handlers validate the GroupContext the joiner accepts.
+	if cfg != nil {
+		if err := group.SetExtensionHandlers(ctx, cfg.extensionHandlers...); err != nil {
+			return nil, err
+		}
+	}
+
 	// Record the GroupInfo on the caller's Welcome only once the join has succeeded.
 	// A failed join must leave the Welcome unchanged.
 	welcome.GroupInfo = groupInfo
@@ -1230,10 +1237,11 @@ func verifyGroupInfoSignature(groupInfo *Info, tree *treesync.RatchetTree) error
 }
 
 // checkJoinerSupportsGroupContextExtensions checks that every extension of a GroupContext is of a type
-// that this library processes (RFC 9420 §13.4), as a joiner by Welcome or by external commit must.
-func checkJoinerSupportsGroupContextExtensions(exts []Extension) error {
+// that this library processes, or that the application handles through WithJoinExtensionHandlers (RFC 9420
+// §13.4), as a joiner by Welcome or by external commit must. cfg is nil for an external commit.
+func checkJoinerSupportsGroupContextExtensions(exts []Extension, cfg *joinConfig) error {
 	for _, ext := range exts {
-		if !slices.Contains(keypackages.SupportedExtensionTypes(), uint16(ext.Type)) {
+		if !slices.Contains(keypackages.SupportedExtensionTypes(), uint16(ext.Type)) && !cfg.hasExtensionHandler(ext.Type) {
 			return fmt.Errorf("joiner does not support GroupContext extension type 0x%04x (RFC §13.4): %w", uint16(ext.Type), ErrRequiredExtensionMissing)
 		}
 	}
