@@ -56,6 +56,7 @@
 // API so only the accepted commit advances local state:
 //
 //	handle, _  := alice.CommitPendingProposalsStaged(ctx, groupID)
+//	next, _    := handle.Export("my-app", nil, 32)     // secret of the epoch the commit creates
 //	// ... wait for DS to accept or reject ...
 //	welcome, _ := alice.ConfirmPendingCommit(ctx, handle)   // DS accepted
 //	// — or —

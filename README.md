@@ -172,6 +172,7 @@ client.CancelPendingProposals(ctx, groupID)             // discard without commi
 
 // RFC §14 staged commit (DS conflict-safe)
 handle, _  := client.CommitPendingProposalsStaged(ctx, groupID) // generate only, no state change
+next, _    := handle.Export(label, exportCtx, 32)               // exporter secret of the epoch it creates
 welcome, _ := client.ConfirmPendingCommit(ctx, handle)          // DS accepted → merge + welcome
 _           = client.DiscardPendingCommit(ctx, handle)          // DS rejected → rollback
 

@@ -376,6 +376,36 @@ func (sc *StagedCommit) releaseRootPathSecret() {
 	sc.rootPathSecret = nil
 }
 
+// releaseEpochSecrets erases the secrets of the epoch that sc would create and its joiner secret. It is
+// called when sc is discarded or superseded by another commit, because that epoch will not exist.
+func (sc *StagedCommit) releaseEpochSecrets() {
+	if sc == nil {
+		return
+	}
+	sc.precomputedEpochSecrets.Zero()
+	if sc.joinerSecret != nil {
+		sc.joinerSecret.Erase()
+	}
+}
+
+// Export derives an exporter secret (RFC 9420 §8.5) of the epoch that sc creates, before the commit is
+// merged. It returns the value that Group.Export returns once the commit is merged, and that the other
+// members derive when they process the commit.
+//
+// Only a commit created by this member holds the secrets of its epoch. A commit that was discarded, or
+// superseded because another commit was merged, returns an error wrapping ErrNoPendingCommit: its epoch
+// will not exist, and its secrets are erased.
+func (sc *StagedCommit) Export(label string, context []byte, length int) ([]byte, error) {
+	if sc == nil || sc.precomputedEpochSecrets == nil || sc.precomputedGroupContext == nil {
+		return nil, fmt.Errorf("group: staged commit has no epoch secrets: only a commit created by this member has them")
+	}
+	if sc.discarded {
+		return nil, fmt.Errorf("staged commit was discarded: %w", ErrNoPendingCommit)
+	}
+	return schedule.Exporter(sc.precomputedEpochSecrets.ExporterSecret, sc.precomputedGroupContext.CipherSuite,
+		schedule.ExporterLabel(label), context, length)
+}
+
 // PskIDs returns the PSK identifiers used by the staged commit.
 func (sc *StagedCommit) PskIDs() []PskID {
 	if sc == nil {

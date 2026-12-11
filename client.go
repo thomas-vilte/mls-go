@@ -2427,6 +2427,37 @@ func (h *PendingCommitHandle) release() {
 // CommitBytes returns the serialized MLS Commit message to send to the Delivery Service.
 func (h *PendingCommitHandle) CommitBytes() []byte { return h.commitBytes }
 
+// Export derives exporter secret material (RFC 9420 §8.5) for the epoch that the staged commit creates,
+// before ConfirmPendingCommit applies it. The result is the value that [Client.Export] returns after
+// ConfirmPendingCommit, and that the other members export once they process the commit. An application
+// can use it to prepare keys for the next epoch while the Delivery Service decides on the commit.
+//
+// The epoch exists only if ConfirmPendingCommit succeeds, and Export does not check that it still can.
+// If the Delivery Service rejects the commit, or ConfirmPendingCommit fails, for example with
+// ErrStalePendingCommit, the application must drop the value. After the handle is resolved by
+// ConfirmPendingCommit or DiscardPendingCommit, Export returns an error wrapping ErrNoPendingCommit.
+// Under CacheAlways it also does once another commit was applied to the group, because that commit
+// supersedes the staged one. If the local member left the group or was removed from it, Export returns
+// ErrGroupNotFound.
+func (h *PendingCommitHandle) Export(label string, exportContext []byte, length int) ([]byte, error) {
+	if h == nil || h.entry == nil {
+		return nil, fmt.Errorf("nil pending commit handle")
+	}
+	h.entry.mu.Lock()
+	defer h.entry.mu.Unlock()
+	if h.released {
+		return nil, fmt.Errorf("pending commit handle already resolved: %w", ErrNoPendingCommit)
+	}
+	if h.entry.forgotten {
+		return nil, ErrGroupNotFound
+	}
+	secret, err := h.staged.Export(label, exportContext, length)
+	if err != nil {
+		return nil, fmt.Errorf("exporting secret of the staged epoch: %w", err)
+	}
+	return secret, nil
+}
+
 // CommitPendingProposalsStaged generates a commit per RFC 9420 §14 WITHOUT applying
 // it to local state. This is the RFC-compliant alternative to CommitPendingProposals.
 //
