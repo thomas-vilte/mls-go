@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixes
+
+- A GroupInfo, the one from `GetGroupInfo` and the one inside a Welcome, no longer repeats the GroupContext extensions in `GroupInfo.Extensions`. RFC 9420 §17.3 only allows the GroupInfo extensions there (`ratchet_tree`, `external_pub`); the GroupContext ones are still in `GroupInfo.GroupContext.Extensions`. OpenMLS refused the GroupInfo of a group with `external_senders` or `required_capabilities`, so it could not join such a group from mls-go or send it an external proposal.
+
 ## [v1.7.0] - 2026-12-11
 
 [v1.7.0]: https://github.com/thomas-vilte/mls-go/compare/v1.6.0...v1.7.0
