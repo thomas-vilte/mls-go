@@ -8,7 +8,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /src
 
-RUN git clone https://github.com/openmls/openmls.git
+# OpenMLS revision to build. The wire-format patch below is made against this
+# revision; when you move it, regenerate the patch too.
+ARG OPENMLS_REV=58650e467ef88faadbc2e36ad1b31a576b48225e
+
+RUN git clone https://github.com/openmls/openmls.git \
+    && git -C openmls checkout --detach "$OPENMLS_REV"
 
 COPY openmls-interop-client-wire-format.patch /tmp/openmls-interop-client-wire-format.patch
 

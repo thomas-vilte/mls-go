@@ -30,7 +30,7 @@ NC='\033[0m'
 # Without it the full suite runs in a few minutes instead of several hours.
 SELF_CONFIGS=(welcome_join application commit external_join external_proposals reinit branch)
 MLSPP_CROSS_CONFIGS=(welcome_join application commit external_join external_proposals reinit branch)
-OPENMLS_CROSS_CONFIGS=(welcome_join application external_join)
+OPENMLS_CROSS_CONFIGS=(welcome_join application commit external_join external_proposals reinit branch)
 
 if [ -n "$RUN_STRESS" ]; then
     SELF_CONFIGS+=(deep_random)

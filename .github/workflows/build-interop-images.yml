@@ -6,8 +6,10 @@ name: Build interop images
 #
 # Triggers:
 #   - when the Dockerfiles (or the OpenMLS patch) change
-#   - weekly, because the Dockerfiles clone upstream mlspp/openmls at build
-#     time — a periodic rebuild keeps the images tracking upstream
+#   - weekly, because the mlspp Dockerfile clones upstream at build time and
+#     a periodic rebuild keeps that image tracking upstream. OpenMLS is pinned
+#     to a revision in its Dockerfile, so its weekly rebuild only picks up
+#     new base images.
 #   - manually via workflow_dispatch
 on:
   push:
