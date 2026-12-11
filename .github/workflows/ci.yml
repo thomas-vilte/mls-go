@@ -4,26 +4,37 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, dev]
+    branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The tests run with the diagnostics tag: it only adds test files, so the run
+# covers every test, including the regression tests that need the tag.
 jobs:
   test:
-    name: Build & Test
+    name: Build & Test (Go ${{ matrix.go }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The minimum version in go.mod, and the latest release.
+        go: ['1.26', 'stable']
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
 
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26'
+          go-version: ${{ matrix.go }}
           cache: true
 
       - name: Verify go.mod is tidy
+        if: matrix.go == '1.26'
         run: |
           go mod tidy
           git diff --exit-code go.mod go.sum
@@ -32,9 +43,10 @@ jobs:
         run: go build ./...
 
       - name: Test (race + coverage)
-        run: go test -race -coverprofile=coverage.txt -covermode=atomic ./...
+        run: go test -race -tags diagnostics -coverprofile=coverage.txt -covermode=atomic ./...
 
       - name: Upload coverage
+        if: matrix.go == '1.26'
         uses: codecov/codecov-action@v7
         with:
           files: ./coverage.txt
@@ -44,10 +56,9 @@ jobs:
   test-windows:
     name: Test (Windows)
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
 
       - uses: actions/setup-go@v6
         with:
@@ -55,15 +66,16 @@ jobs:
           cache: true
 
       - name: Test
-        run: go test ./...
+        run: go test -tags diagnostics ./...
 
       - name: Test (interop/server)
         working-directory: interop/server
-        run: go test ./...
+        run: go test -tags diagnostics ./...
 
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -81,6 +93,7 @@ jobs:
   vet:
     name: Vet
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -91,17 +104,18 @@ jobs:
 
       - run: go vet ./...
 
+      - run: go vet -tags diagnostics ./...
+
   nested:
     name: Nested modules (${{ matrix.module }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         module: [interop/server, interop/testrunner]
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
 
       - uses: actions/setup-go@v6
         with:
@@ -111,11 +125,11 @@ jobs:
 
       - name: Vet
         working-directory: ${{ matrix.module }}
-        run: go vet ./...
+        run: go vet ./... && go vet -tags diagnostics ./...
 
       - name: Test
         working-directory: ${{ matrix.module }}
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -tags diagnostics ./...
 
       - name: golangci-lint
         if: matrix.module == 'interop/server'
@@ -128,6 +142,7 @@ jobs:
   vulncheck:
     name: Vulnerability check (${{ matrix.module }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -149,18 +164,3 @@ jobs:
       - name: govulncheck
         working-directory: ${{ matrix.module }}
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-
-  bench:
-    name: Performance Benchmarks
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.26'
-          cache: true
-
-      - name: Run Benchmarks
-        run: go test -bench=. -benchtime=5s ./group/ ./ciphersuite/

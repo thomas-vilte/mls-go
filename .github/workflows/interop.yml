@@ -22,7 +22,7 @@ on:
       - 'interop/**'
       - '.github/workflows/interop.yml'
   pull_request:
-    branches: [main, dev]
+    branches: [main]
 
 permissions:
   contents: read
