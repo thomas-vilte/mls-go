@@ -113,20 +113,22 @@ jobs:
             *.cache-from=type=gha,scope=interop-cross-${{ matrix.target }}
             *.cache-to=type=gha,scope=interop-cross-${{ matrix.target }},mode=max
 
-      # A PR that changes the target's Dockerfile or patch is tested against the
-      # image it builds, not against the one published from main.
-      - name: Check whether the PR changes the target image
+      # A PR or a merge that changes the target's Dockerfile or patch is tested
+      # against the image it builds. On a merge to main the published image is
+      # rebuilt at the same time, so pulling it would test the old one.
+      - name: Check whether this change touches the target image
         id: image
         shell: bash
         run: |
           build=false
-          if [ "${{ github.event_name }}" = pull_request ] &&
+          event='${{ github.event_name }}'
+          if { [ "$event" = pull_request ] || [ "$event" = push ]; } &&
              git diff --name-only HEAD^1 HEAD | grep -qE '^docker/(Dockerfile\.${{ matrix.target }}|${{ matrix.target }}-.*\.patch)$'; then
             build=true
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
-      - name: Build cross-target image from this PR
+      - name: Build cross-target image from this change
         if: steps.image.outputs.build == 'true'
         uses: docker/build-push-action@v7
         with:

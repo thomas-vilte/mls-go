@@ -9,7 +9,13 @@ RUN useradd -m user
 USER user
 WORKDIR /home/user
 
-RUN git clone --recursive https://github.com/cisco/mlspp.git
+# mlspp revision to build. A change upstream only reaches the interop tests
+# when this moves; the sed edits below are made against this revision.
+ARG MLSPP_REV=fc724c3100ce3b5d8565dbd6d93648a440991a8c
+
+RUN git clone https://github.com/cisco/mlspp.git \
+    && git -C mlspp checkout --detach "$MLSPP_REV" \
+    && git -C mlspp submodule update --init --recursive
 WORKDIR mlspp
 
 RUN sed -i 's/#if !defined(P256_SHA256)/#if defined(WITH_PQ)/g' src/crypto.cpp
