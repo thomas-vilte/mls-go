@@ -157,6 +157,9 @@ for suite in $SUITES; do
     else
       failed=$((failed + 1))
       printf "FAIL: [%s] suite=%s config=%s\n" "$KIND" "$suite" "$cfg"
+      # The runner lists every actor combination after the error, which can
+      # push it out of the tail, so print the error lines first.
+      grep -E "\"(error|failed_step_json)\":" "$log" | head -20
       tail -80 "$log"
     fi
   done
