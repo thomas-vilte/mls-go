@@ -1,6 +1,7 @@
 package group
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/thomas-vilte/mls-go/keypackages"
@@ -257,8 +258,19 @@ func NewBranchPSKProposal(groupID []byte, epoch uint64, nonce []byte) *Proposal 
 
 // ValidateProposal validates a proposal according to RFC 9420 §12.2.
 //
-// Validation includes checking proposal type support and proposal-specific constraints.
+// Validation includes checking proposal type support and proposal-specific constraints. Every
+// error wraps ErrInvalidProposal, like the other proposal checks of a Commit, together with the
+// specific error, such as ErrUnsupportedProposalType or ErrNilAddProposal.
 func ValidateProposal(proposal *Proposal, capabilities *keypackages.Capabilities) error {
+	err := validateProposal(proposal, capabilities)
+	if err == nil || errors.Is(err, ErrInvalidProposal) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrInvalidProposal, err)
+}
+
+// validateProposal holds the checks of ValidateProposal.
+func validateProposal(proposal *Proposal, capabilities *keypackages.Capabilities) error {
 	if proposal == nil {
 		return ErrNilProposal
 	}
