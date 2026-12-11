@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Other changes
+
+- The mlspp interop image gives every entry of the interop client's caches its own ID. The client took the ID from the first 4 bytes of a hash and kept the old entry when two shared one, and its state cache holds tens of thousands of entries over a full cross run, so about one run in five failed one scenario with another group's state. This was the intermittent mlspp failure the interop workflow has shown since at least October.
+
 ## [v1.7.1] - 2026-12-11
 
 [v1.7.1]: https://github.com/thomas-vilte/mls-go/compare/v1.7.0...v1.7.1

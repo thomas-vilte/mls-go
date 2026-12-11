@@ -40,6 +40,26 @@ WORKDIR cmd/interop
 RUN sed -i 's/all_supported_suites/all_supported_cipher_suites/g' src/main.cpp && \
     sed -i 's/all_supported_suites/all_supported_cipher_suites/g' src/mls_client_impl.cpp
 
+# The interop client keys its caches by the first 4 bytes of a KeyPackage ref,
+# an epoch authenticator or a public key, and stores entries with
+# std::map::emplace, which keeps the old entry when the key is taken. The state
+# cache keeps every epoch until the test frees the last one, so over a full
+# cross run it holds tens of thousands of entries and two of them sharing a key
+# is likely. The test then goes on with the state of another group and fails
+# with errors like "Welcome not intended for key package", "Unknown Resumption
+# PSK" or members that disagree on the epoch authenticator. A counter gives
+# every entry its own ID. The check fails the build if the source changes and
+# the edits stop applying.
+RUN sed -i 's/^  std::map<uint32_t, CachedJoin> join_cache;$/  uint32_t next_cache_id = 1;\n&/' src/mls_client_impl.h && \
+    sed -i -e 's/MLS_NAMESPACE::tls::get<uint32_t>(kp_priv\.key_package\.ref())/next_cache_id++/' \
+        -e 's/MLS_NAMESPACE::tls::get<uint32_t>(state\.epoch_authenticator())/next_cache_id++/' \
+        -e '/^  state_id += state\.index()\.val;$/d' \
+        -e 's/MLS_NAMESPACE::tls::get<uint32_t>(priv\.public_key\.data)/next_cache_id++/' \
+        src/mls_client_impl.cpp && \
+    grep -q 'next_cache_id = 1;' src/mls_client_impl.h && \
+    test "$(grep -c 'next_cache_id++' src/mls_client_impl.cpp)" = 4 && \
+    ! grep -q 'tls::get<uint32_t>' src/mls_client_impl.cpp
+
 RUN cmake -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE=${TOOLCHAIN} \
