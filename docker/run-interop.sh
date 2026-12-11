@@ -30,7 +30,7 @@ NC='\033[0m'
 # Without it the full suite runs in a few minutes instead of several hours.
 SELF_CONFIGS=(welcome_join application commit external_join external_proposals reinit branch)
 MLSPP_CROSS_CONFIGS=(welcome_join application commit external_join external_proposals reinit branch)
-OPENMLS_CROSS_CONFIGS=(welcome_join application external_join)
+OPENMLS_CROSS_CONFIGS=(welcome_join application commit external_join external_proposals reinit branch)
 
 if [ -n "$RUN_STRESS" ]; then
     SELF_CONFIGS+=(deep_random)
@@ -157,6 +157,9 @@ for suite in $SUITES; do
     else
       failed=$((failed + 1))
       printf "FAIL: [%s] suite=%s config=%s\n" "$KIND" "$suite" "$cfg"
+      # The runner lists every actor combination after the error, which can
+      # push it out of the tail, so print the error lines first.
+      grep -E "\"(error|failed_step_json)\":" "$log" | head -20
       tail -80 "$log"
     fi
   done
