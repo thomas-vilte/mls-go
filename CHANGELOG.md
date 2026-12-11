@@ -4,9 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.7.1] - 2026-12-11
+
+[v1.7.1]: https://github.com/thomas-vilte/mls-go/compare/v1.7.0...v1.7.1
+
+An interoperability fix found by running the interop tests against the current OpenMLS. No API changes.
+
 ### Fixes
 
-- A GroupInfo, the one from `GetGroupInfo` and the one inside a Welcome, no longer repeats the GroupContext extensions in `GroupInfo.Extensions`. RFC 9420 §17.3 only allows the GroupInfo extensions there (`ratchet_tree`, `external_pub`); the GroupContext ones are still in `GroupInfo.GroupContext.Extensions`. OpenMLS refused the GroupInfo of a group with `external_senders` or `required_capabilities`, so it could not join such a group from mls-go or send it an external proposal.
+- A GroupInfo, the one from `GetGroupInfo` and the one inside a Welcome, no longer repeats the GroupContext extensions in `GroupInfo.Extensions`. RFC 9420 §17.3 only allows the GroupInfo extensions there (`ratchet_tree`, `external_pub`); the GroupContext ones are still in `GroupInfo.GroupContext.Extensions`. OpenMLS refused the GroupInfo of a group with `external_senders` or `required_capabilities`, so it could not join such a group from mls-go or send it an external proposal (#204).
+
+### Other changes
+
+- The interop tests run all seven scenarios against OpenMLS, built at a pinned revision, as they already did against mlspp (#201).
 
 ## [v1.7.0] - 2026-12-11
 
