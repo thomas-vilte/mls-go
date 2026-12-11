@@ -15,6 +15,24 @@ import (
 type Secret struct {
 	Value   []byte
 	hashNew func() hash.Hash
+	// erased is set by Erase. Zeroed bytes are still a valid HKDF or HMAC key, so an erased secret refuses to
+	// derive anything instead of producing values that look valid.
+	erased bool
+}
+
+// ErrSecretErased is returned when an erased secret is used to derive a value.
+var ErrSecretErased = errors.New("ciphersuite: secret was erased")
+
+// Erase zeroes the secret in place and marks it as unusable: HKDFExpand, DeriveSecret, KdfExpandLabel,
+// HKDFExtract and Hmac return ErrSecretErased afterwards. A caller that kept a pointer to a secret that its
+// owner erased (for example the one EpochSecrets returned before a commit) gets an error instead of values
+// derived from zeros (RFC 9420 §9.2 asks for the secrets of an old epoch to be deleted). Erase on nil is a no-op.
+func (s *Secret) Erase() {
+	if s == nil {
+		return
+	}
+	s.SecureZero()
+	s.erased = true
 }
 
 // hashFunc returns the hash constructor, defaulting to SHA-256 for backward compat.
@@ -98,11 +116,15 @@ func (s *Secret) Len() int {
 
 // Clone creates a copy of the Secret, preserving the hash function.
 func (s *Secret) Clone() *Secret {
-	if s == nil || s.Value == nil {
+	if s == nil {
 		return &Secret{Value: nil}
+	}
+	if s.Value == nil {
+		return &Secret{erased: s.erased}
 	}
 	cp := NewSecret(s.Value)
 	cp.hashNew = s.hashNew
+	cp.erased = s.erased
 	return cp
 }
 
@@ -114,6 +136,9 @@ func (s *Secret) Clone() *Secret {
 func (s *Secret) HKDFExtract(ikm *Secret) (*Secret, error) {
 	if s == nil {
 		return nil, fmt.Errorf("salt is nil")
+	}
+	if s.erased || (ikm != nil && ikm.erased) {
+		return nil, ErrSecretErased
 	}
 	if ikm == nil {
 		ikm = ZeroSecret(len(s.Value))
@@ -137,6 +162,9 @@ func (s *Secret) HKDFExtract(ikm *Secret) (*Secret, error) {
 func (s *Secret) HKDFExpand(info []byte, length int) (*Secret, error) {
 	if s == nil {
 		return nil, fmt.Errorf("prk is nil")
+	}
+	if s.erased {
+		return nil, ErrSecretErased
 	}
 	if length <= 0 {
 		return nil, ErrInvalidLength
@@ -201,6 +229,9 @@ func (s *Secret) KdfExpandLabel(label string, context []byte, length int) (*Secr
 func (s *Secret) Hmac(message []byte) ([]byte, error) {
 	if s == nil {
 		return nil, fmt.Errorf("key is nil")
+	}
+	if s.erased {
+		return nil, ErrSecretErased
 	}
 
 	result := hmacWithHash(s.hashFunc(), s.Value, message)
