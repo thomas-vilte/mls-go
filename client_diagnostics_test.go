@@ -6,6 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -13,6 +17,171 @@ import (
 	"github.com/thomas-vilte/mls-go/group"
 	memorystore "github.com/thomas-vilte/mls-go/storage/memory"
 )
+
+// Additional diagnostics for valid Client flows: leaving, removal, rejoining and
+// message delivery.
+
+// newValidClientPair creates a two-member group of alice and bob, with bob on an in-memory store and the given
+// cache strategy.
+func newValidClientPair(t *testing.T, strategy CacheStrategy) (alice, bob *Client, gid []byte) {
+	t.Helper()
+	ctx := context.Background()
+	cs := ciphersuite.MLS128DHKEMX25519
+	var err error
+	alice, err = NewClient([]byte("alice"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(alice): %v", err)
+	}
+	bobStore := memorystore.NewStore()
+	bob, err = NewClient([]byte("bob"), cs, WithStorage(bobStore, bobStore), WithCacheStrategy(strategy))
+	if err != nil {
+		t.Fatalf("NewClient(bob): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = alice.Close()
+		_ = bob.Close()
+	})
+	gid, err = alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	kp, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	_, w, err := alice.InviteMember(ctx, gid, kp)
+	if err != nil {
+		t.Fatalf("InviteMember: %v", err)
+	}
+	if _, err := bob.JoinGroup(ctx, w); err != nil {
+		t.Fatalf("JoinGroup: %v", err)
+	}
+	return alice, bob, gid
+}
+
+// TestInOrderDeliveryWithCacheNone checks that legitimate messages delivered in order with CacheNone are each
+// accepted once.
+func TestInOrderDeliveryWithCacheNone(t *testing.T) {
+	ctx := context.Background()
+	alice, bob, gid := newValidClientPair(t, CacheNone)
+	for i := 0; i < 20; i++ {
+		ct, err := alice.SendMessage(ctx, gid, []byte{byte(i)})
+		if err != nil {
+			t.Fatalf("SendMessage(%d): %v", i, err)
+		}
+		msg, err := bob.ReceiveMessage(ctx, gid, ct)
+		if err != nil {
+			t.Fatalf("ReceiveMessage(%d): %v", i, err)
+		}
+		if len(msg.Plaintext) != 1 || msg.Plaintext[0] != byte(i) {
+			t.Fatalf("ReceiveMessage(%d) plaintext = %v", i, msg.Plaintext)
+		}
+	}
+}
+
+// TestOutOfOrderDeliveryWithCacheAlways checks that legitimate messages delivered out of order with
+// CacheAlways, the last one first, are each accepted once.
+func TestOutOfOrderDeliveryWithCacheAlways(t *testing.T) {
+	ctx := context.Background()
+	alice, bob, gid := newValidClientPair(t, CacheAlways)
+	const n = 20
+	cts := make([][]byte, n)
+	for i := range cts {
+		ct, err := alice.SendMessage(ctx, gid, []byte{byte(i)})
+		if err != nil {
+			t.Fatalf("SendMessage(%d): %v", i, err)
+		}
+		cts[i] = ct
+	}
+	order := append([]int{n - 1}, make([]int, 0, n-1)...)
+	for i := 0; i < n-1; i++ {
+		order = append(order, i)
+	}
+	for _, i := range order {
+		msg, err := bob.ReceiveMessage(ctx, gid, cts[i])
+		if err != nil {
+			t.Fatalf("out-of-order ReceiveMessage(%d): %v", i, err)
+		}
+		if len(msg.Plaintext) != 1 || msg.Plaintext[0] != byte(i) {
+			t.Fatalf("out-of-order ReceiveMessage(%d) plaintext = %v", i, msg.Plaintext)
+		}
+	}
+}
+
+// TestOtherMembersProcessLeaveProposal checks that alice processes the leave proposal of bob and commits it.
+func TestOtherMembersProcessLeaveProposal(t *testing.T) {
+	ctx := context.Background()
+	alice, bob, gid := newValidClientPair(t, CacheNone)
+	proposal, err := bob.LeaveGroup(ctx, gid)
+	if err != nil {
+		t.Fatalf("LeaveGroup: %v", err)
+	}
+	if err := alice.ProcessPublicMessage(ctx, gid, proposal); err != nil {
+		t.Fatalf("alice.ProcessPublicMessage(bob leave proposal): %v", err)
+	}
+	if _, _, err := alice.CommitPendingProposals(ctx, gid); err != nil {
+		t.Fatalf("alice.CommitPendingProposals(bob leave): %v", err)
+	}
+}
+
+// TestRejoinAfterLeave checks that bob can join again with a new Welcome after leaving the group and alice
+// committing his leave proposal.
+func TestRejoinAfterLeave(t *testing.T) {
+	ctx := context.Background()
+	alice, bob, gid := newValidClientPair(t, CacheNone)
+	proposal, err := bob.LeaveGroup(ctx, gid)
+	if err != nil {
+		t.Fatalf("LeaveGroup: %v", err)
+	}
+	if err := alice.ProcessPublicMessage(ctx, gid, proposal); err != nil {
+		t.Fatalf("alice.ProcessPublicMessage(bob leave proposal): %v", err)
+	}
+	if _, _, err := alice.CommitPendingProposals(ctx, gid); err != nil {
+		t.Fatalf("alice.CommitPendingProposals(bob leave): %v", err)
+	}
+	kp, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	_, w, err := alice.InviteMember(ctx, gid, kp)
+	if err != nil {
+		t.Fatalf("InviteMember(rejoin): %v", err)
+	}
+	if _, err := bob.JoinGroup(ctx, w); err != nil {
+		t.Fatalf("JoinGroup(rejoin): %v", err)
+	}
+	ct, err := alice.SendMessage(ctx, gid, []byte("welcome back"))
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if _, err := bob.ReceiveMessage(ctx, gid, ct); err != nil {
+		t.Fatalf("ReceiveMessage after rejoin: %v", err)
+	}
+}
+
+// TestRejoinAfterRemoval checks that bob can join again with a new Welcome after being removed.
+func TestRejoinAfterRemoval(t *testing.T) {
+	ctx := context.Background()
+	alice, bob, gid := newValidClientPair(t, CacheNone)
+	commit, err := alice.RemoveMember(ctx, gid, []byte("bob"))
+	if err != nil {
+		t.Fatalf("RemoveMember: %v", err)
+	}
+	if err := bob.ProcessCommit(ctx, gid, commit); err == nil {
+		t.Fatalf("bob.ProcessCommit(remove bob) returned nil; want a removal result")
+	}
+	kp, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	_, w, err := alice.InviteMember(ctx, gid, kp)
+	if err != nil {
+		t.Fatalf("InviteMember(rejoin): %v", err)
+	}
+	if _, err := bob.JoinGroup(ctx, w); err != nil {
+		t.Fatalf("JoinGroup(rejoin after removal): %v", err)
+	}
+}
 
 // Additional diagnostics for the local group state of the Client.
 
@@ -339,5 +508,100 @@ func TestClientRefusesReplayOfLatestMessageAfterReload(t *testing.T) {
 				t.Errorf("replay of the last application message accepted with %s: plaintext %q delivered again", tc.name, msg.Plaintext)
 			}
 		})
+	}
+}
+
+// Additional diagnostics for client commit policy enforcement.
+
+// TestClientPublicCommitEnforcesProposalPolicy checks that both client commit entry points apply the configured proposal policy.
+func TestClientPublicCommitEnforcesProposalPolicy(t *testing.T) {
+	ctx := t.Context()
+	alice, bob, groupID := newCommitPolicyTestPair(t, WithProposalPolicy(identityBlockingPolicy{blocked: "mallory"}))
+	commit := newInlineAddCommit(t, bob, groupID, newCommitPolicyTestClient(t, "mallory"))
+
+	// Control: ProcessCommit refuses the commit, and a refusal leaves the state unchanged.
+	if err := alice.ProcessCommit(ctx, groupID, commit); err == nil || !strings.Contains(err.Error(), "blocked by policy") {
+		t.Fatalf("control ProcessCommit(add mallory): err = %v, want policy rejection", err)
+	}
+	epochBefore, membersBefore := commitPolicyTestState(t, alice, groupID)
+	err := alice.ProcessPublicMessage(ctx, groupID, commit)
+	epochAfter, membersAfter := commitPolicyTestState(t, alice, groupID)
+	if err == nil || !strings.Contains(err.Error(), "blocked by policy") {
+		t.Errorf("ProcessPublicMessage(same commit adding mallory): err = %v, want policy rejection; epoch %d -> %d, members %v -> %v",
+			err, epochBefore, epochAfter, membersBefore, membersAfter)
+	}
+}
+
+// TestClientPublicCommitEnforcesCredentialValidator checks that both client commit entry points apply the configured credential validator.
+func TestClientPublicCommitEnforcesCredentialValidator(t *testing.T) {
+	ctx := t.Context()
+	alice, bob, groupID := newCommitPolicyTestPair(t, WithCredentialValidator(rejectingValidator{rejectIdentity: "mallory"}))
+	commit := newInlineAddCommit(t, bob, groupID, newCommitPolicyTestClient(t, "mallory"))
+
+	// Control: the same bytes through ProcessCommit are refused.
+	if err := alice.ProcessCommit(ctx, groupID, commit); err == nil || !strings.Contains(err.Error(), `identity "mallory" rejected`) {
+		t.Fatalf("control ProcessCommit(add mallory): err = %v, want credential rejection", err)
+	}
+	epochBefore, membersBefore := commitPolicyTestState(t, alice, groupID)
+	err := alice.ProcessPublicMessage(ctx, groupID, commit)
+	epochAfter, membersAfter := commitPolicyTestState(t, alice, groupID)
+	if err == nil || !strings.Contains(err.Error(), `identity "mallory" rejected`) {
+		t.Errorf("ProcessPublicMessage(same commit adding mallory) with validator: err = %v, want credential rejection; epoch %d -> %d, members %v -> %v",
+			err, epochBefore, epochAfter, membersBefore, membersAfter)
+	}
+}
+
+// TestCICoversNestedModules checks that every nested Go module is listed
+// in the CI matrix and that the workflow includes vet and race-enabled tests.
+func TestCICoversNestedModules(t *testing.T) {
+	raw, err := os.ReadFile(".github/workflows/ci.yml")
+	if err != nil {
+		t.Fatalf("reading ci.yml: %v", err)
+	}
+	ci := string(raw)
+	if !strings.Contains(ci, "nested:") {
+		t.Fatalf("ci.yml has no nested job")
+	}
+	var modules []string
+	err = filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && d.Name() == ".git" && path != "." {
+			return filepath.SkipDir
+		}
+		if !d.IsDir() && d.Name() == "go.mod" {
+			dir := filepath.ToSlash(filepath.Dir(path))
+			if dir != "." {
+				modules = append(modules, dir)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking tree: %v", err)
+	}
+	if len(modules) == 0 {
+		t.Fatalf("no nested go.mod found; the test is not checking anything")
+	}
+	matrixLine := ""
+	for _, line := range strings.Split(ci, "\n") {
+		if strings.Contains(line, "module: [") {
+			matrixLine = line
+		}
+	}
+	if matrixLine == "" {
+		t.Fatalf("ci.yml has no 'module: [...]' matrix line")
+	}
+	for _, m := range modules {
+		if !strings.Contains(matrixLine, m) {
+			t.Errorf("nested module %q is not in the nested CI matrix line %q", m, strings.TrimSpace(matrixLine))
+		}
+	}
+	// Each nested module must run vet and uncached tests with the race detector.
+	for _, step := range []string{"go vet ./...", "go test -race -count=1 ./..."} {
+		if !strings.Contains(ci, step) {
+			t.Errorf("ci.yml does not run %q for the nested modules", step)
+		}
 	}
 }

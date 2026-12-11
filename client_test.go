@@ -12,14 +12,19 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
+	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/group"
 	"github.com/thomas-vilte/mls-go/internal/tls"
+	"github.com/thomas-vilte/mls-go/keypackages"
+	"github.com/thomas-vilte/mls-go/schedule"
 	filestore "github.com/thomas-vilte/mls-go/storage/file"
 	memorystore "github.com/thomas-vilte/mls-go/storage/memory"
 )
@@ -1842,5 +1847,1367 @@ func TestClientProposeReInit(t *testing.T) {
 	}
 	if len(msg) == 0 {
 		t.Fatal("expected non-empty proposal message")
+	}
+}
+
+// TestClientJoinUnsupportedCipherSuite verifies that join operations reject
+// unsupported cipher suites without panicking.
+func TestClientJoinUnsupportedCipherSuite(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cs := ciphersuite.MLS128DHKEMP256
+
+	alice, err := NewClient([]byte("alice"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(alice): %v", err)
+	}
+	t.Cleanup(func() { _ = alice.Close() })
+	bob, err := NewClient([]byte("bob"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(bob): %v", err)
+	}
+	t.Cleanup(func() { _ = bob.Close() })
+	charlie, err := NewClient([]byte("charlie"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(charlie): %v", err)
+	}
+	t.Cleanup(func() { _ = charlie.Close() })
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	groupInfo, err := alice.GroupInfo(ctx, groupID)
+	if err != nil {
+		t.Fatalf("GroupInfo: %v", err)
+	}
+
+	for _, suite := range []uint16{0x0080, 0x0000, 0xFFFF} {
+		t.Run(fmt.Sprintf("JoinGroup/cs=0x%04x", suite), func(t *testing.T) {
+			if _, err := bob.FreshKeyPackageBytes(t.Context()); err != nil {
+				t.Fatalf("FreshKeyPackageBytes: %v", err)
+			}
+			// 4 bytes: cipher_suite, empty secrets<V>, empty encrypted_group_info<V>.
+			welcome := []byte{byte(suite >> 8), byte(suite), 0x00, 0x00}
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("JoinGroup panicked: %v", r)
+					}
+				}()
+				if _, err := bob.JoinGroup(t.Context(), welcome); !errors.Is(err, group.ErrUnsupportedCipherSuite) {
+					t.Fatalf("JoinGroup err = %v, want group.ErrUnsupportedCipherSuite", err)
+				}
+			}()
+		})
+	}
+
+	// Control: the genuine GroupInfo, with its own cipher suite, must still be accepted.
+	t.Run("ExternalJoin/control", func(t *testing.T) {
+		if _, _, err := charlie.ExternalJoin(t.Context(), groupInfo); err != nil {
+			t.Fatalf("ExternalJoin(genuine GroupInfo): %v", err)
+		}
+	})
+
+	for _, suite := range []uint16{0x0080, 0x0000, 0xFFFF} {
+		t.Run(fmt.Sprintf("ExternalJoin/cs=0x%04x", suite), func(t *testing.T) {
+			// GroupInfo starts with version (2 bytes) followed by cipher_suite (2 bytes).
+			patched := bytes.Clone(groupInfo)
+			patched[2], patched[3] = byte(suite>>8), byte(suite)
+			if _, _, err := charlie.ExternalJoin(t.Context(), patched); !errors.Is(err, group.ErrUnsupportedCipherSuite) {
+				t.Fatalf("ExternalJoin err = %v, want group.ErrUnsupportedCipherSuite", err)
+			}
+		})
+	}
+}
+
+func TestClientClosePreservesIdentity(t *testing.T) {
+	t.Parallel()
+
+	c, err := NewClient([]byte("alice"), ciphersuite.MLS128DHKEMP256)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	before := bytes.Clone(c.identity)
+	if len(before) == 0 {
+		t.Fatal("client identity is empty")
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !bytes.Equal(c.identity, before) {
+		t.Fatalf("identity after Close = %q, want %q", c.identity, before)
+	}
+}
+
+func TestClientSelfUpdateConcurrentClose(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	for round := 0; round < 20; round++ {
+		c, err := NewClient([]byte("alice"), ciphersuite.MLS128DHKEMP256)
+		if err != nil {
+			t.Fatalf("round %d: NewClient: %v", round, err)
+		}
+		groupID, err := c.CreateGroup(ctx)
+		if err != nil {
+			t.Fatalf("round %d: CreateGroup: %v", round, err)
+		}
+
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			if _, err := c.SelfUpdate(ctx, groupID); err != nil && !errors.Is(err, ErrClientClosed) {
+				errs <- err
+			}
+		})
+		wg.Go(func() {
+			<-start
+			if err := c.Close(); err != nil {
+				errs <- err
+			}
+		})
+
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			t.Fatalf("round %d: %v", round, err)
+		}
+	}
+}
+
+// TestClientProcessCommitRefusesAMemberCommitWithoutMembershipKey checks that a PublicMessage commit from a
+// member is refused when the receiver has no membership_key to verify its membership_tag against, and that the
+// refusal leaves the epoch unchanged (RFC 9420 §6.2). ProcessCommit used to skip the check in that case and go
+// on to process the commit.
+func TestClientProcessCommitRefusesAMemberCommitWithoutMembershipKey(t *testing.T) {
+	ctx := t.Context()
+	alice, bob, groupID := newCommitPolicyTestPair(t, WithCacheStrategy(CacheAlways))
+	commit := newInlineAddCommit(t, bob, groupID, newCommitPolicyTestClient(t, "carol"))
+	msg, err := framing.UnmarshalMLSMessage(commit)
+	if err != nil {
+		t.Fatalf("UnmarshalMLSMessage: %v", err)
+	}
+	if _, ok := msg.AsPublic(); !ok {
+		t.Fatal("precondition: the commit must be a PublicMessage")
+	}
+
+	entry, g, err := alice.lockGroup(ctx, groupID)
+	if err != nil {
+		t.Fatalf("lockGroup: %v", err)
+	}
+	key := g.EpochSecrets().MembershipKey
+	g.EpochSecrets().MembershipKey = nil
+	entry.mu.Unlock()
+
+	epochBefore, _ := commitPolicyTestState(t, alice, groupID)
+	err = alice.ProcessCommit(ctx, groupID, commit)
+	if err == nil || !errors.Is(err, framing.ErrInvalidMembershipTag) {
+		t.Fatalf("commit without membership_key: err = %v, want ErrInvalidMembershipTag", err)
+	}
+	if epochAfter, _ := commitPolicyTestState(t, alice, groupID); epochAfter != epochBefore {
+		t.Fatalf("epoch moved from %d to %d after a refused commit", epochBefore, epochAfter)
+	}
+
+	// Control: with its key back, the same commit is accepted.
+	entry, g, err = alice.lockGroup(ctx, groupID)
+	if err != nil {
+		t.Fatalf("lockGroup: %v", err)
+	}
+	g.EpochSecrets().MembershipKey = key
+	entry.mu.Unlock()
+	if err := alice.ProcessCommit(ctx, groupID, commit); err != nil {
+		t.Fatalf("control ProcessCommit: %v", err)
+	}
+}
+
+// credentialBindingMismatchText is the rejection that ValidateWithSignatureKey returns when the end-entity
+// certificate key differs from signature_key (RFC 9420 §5.3).
+const credentialBindingMismatchText = "does not match leaf signature_key"
+
+// newCredentialBindingTestKey returns a fresh P-256 key, the signature scheme of MLS128DHKEMP256.
+func newCredentialBindingTestKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	return key
+}
+
+// newCredentialBindingTestKeyPackage returns an encoded KeyPackage with a certificate
+// for certKey and signatures made with sigKey. Passing the same key makes them match.
+func newCredentialBindingTestKeyPackage(t *testing.T, certKey, sigKey *ecdsa.PrivateKey) []byte {
+	t.Helper()
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "member"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &certKey.PublicKey, certKey)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate: %v", err)
+	}
+	sigECDH, err := sigKey.ECDH()
+	if err != nil {
+		t.Fatalf("sigKey.ECDH: %v", err)
+	}
+	cwk := &credentials.CredentialWithKey{
+		Credential:        credentials.NewX509Credential([][]byte{der}),
+		SignatureKey:      &sigKey.PublicKey,
+		PrivateKey:        sigKey,
+		SignatureKeyBytes: sigECDH.PublicKey().Bytes(),
+	}
+	kp, _, err := keypackages.Generate(cwk, keypackages.MLS128DHKEMP256)
+	if err != nil {
+		t.Fatalf("keypackages.Generate(x509): %v", err)
+	}
+	return kp.Marshal()
+}
+
+// TestClientCredentialSignatureKeyBinding checks that Add operations reject a
+// KeyPackage whose X.509 certificate key differs from its signature_key.
+func TestClientCredentialSignatureKeyBinding(t *testing.T) {
+	ctx := t.Context()
+	cs := ciphersuite.MLS128DHKEMP256
+	aliceCert, alicePriv := generateTestCertificate(t)
+	alice, err := NewClient([]byte(""), cs, WithX509Credential(aliceCert, alicePriv))
+	if err != nil {
+		t.Fatalf("creating alice x509 client: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := alice.Close(); err != nil {
+			t.Errorf("closing alice client: %v", err)
+		}
+	})
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("creating group: %v", err)
+	}
+
+	t.Run("reject/mismatched_certificate", func(t *testing.T) {
+		certKey, sigKey := newCredentialBindingTestKey(t), newCredentialBindingTestKey(t)
+		_, _, err := alice.InviteMember(ctx, groupID, newCredentialBindingTestKeyPackage(t, certKey, sigKey))
+		if err == nil || !strings.Contains(err.Error(), credentialBindingMismatchText) {
+			t.Fatalf("InviteMember(mismatched certificate): err = %v, want %q", err, credentialBindingMismatchText)
+		}
+	})
+
+	t.Run("control/matching_certificate_accepted", func(t *testing.T) {
+		key := newCredentialBindingTestKey(t)
+		commit, welcome, err := alice.InviteMember(ctx, groupID, newCredentialBindingTestKeyPackage(t, key, key))
+		if err != nil {
+			t.Fatalf("InviteMember(matching certificate): %v", err)
+		}
+		if len(commit) == 0 || len(welcome) == 0 {
+			t.Fatal("InviteMember(matching certificate) returned no commit or welcome")
+		}
+	})
+
+	// ProposeAddMember stores a standalone Add, so it refuses the mismatched KeyPackage as well.
+	t.Run("reject/propose_add_mismatched_certificate", func(t *testing.T) {
+		certKey, sigKey := newCredentialBindingTestKey(t), newCredentialBindingTestKey(t)
+		_, err := alice.ProposeAddMember(ctx, groupID, newCredentialBindingTestKeyPackage(t, certKey, sigKey))
+		if err == nil || !strings.Contains(err.Error(), credentialBindingMismatchText) {
+			t.Fatalf("ProposeAddMember(mismatched certificate): err = %v, want %q", err, credentialBindingMismatchText)
+		}
+	})
+
+	t.Run("control/propose_add_matching_certificate_accepted", func(t *testing.T) {
+		key := newCredentialBindingTestKey(t)
+		msg, err := alice.ProposeAddMember(ctx, groupID, newCredentialBindingTestKeyPackage(t, key, key))
+		if err != nil {
+			t.Fatalf("ProposeAddMember(matching certificate): %v", err)
+		}
+		if len(msg) == 0 {
+			t.Fatal("ProposeAddMember(matching certificate) returned no message")
+		}
+	})
+}
+
+// TestClientRefusesItsOwnMessages checks that a client refuses the copy of its own PrivateMessage that a
+// delivery service sends back, an application message or a commit, with framing.ErrOwnMessage. The other member
+// receives the application message. The sender reloads its state from storage before each operation.
+func TestClientRefusesItsOwnMessages(t *testing.T) {
+	ctx := context.Background()
+	store := memorystore.NewStore()
+	alice, bob, gid := newTwoMemberClientGroup(t, store, CacheNone)
+
+	msg, err := bob.SendMessage(ctx, gid, []byte("hello"))
+	if err != nil {
+		t.Fatalf("bob SendMessage: %v", err)
+	}
+	if got, err := alice.ReceiveMessage(ctx, gid, msg); err != nil || string(got.Plaintext) != "hello" {
+		t.Fatalf("alice ReceiveMessage = %v, %v", got, err)
+	}
+	if _, err := bob.ReceiveMessage(ctx, gid, msg); !errors.Is(err, framing.ErrOwnMessage) {
+		t.Fatalf("bob ReceiveMessage(own message): err = %v, want framing.ErrOwnMessage", err)
+	}
+
+	g := loadGroupForTest(t, alice, gid)
+	staged, err := g.CommitWithFormat(alice.sigKey, alice.sigKey.PublicKey(), nil, framing.WireFormatPrivateMessage)
+	if err != nil {
+		t.Fatalf("CommitWithFormat: %v", err)
+	}
+	pm, err := framing.Encrypt(framing.EncryptParams{
+		AuthContent:      staged.AuthenticatedContent(),
+		SenderLeafIndex:  uint32(g.OwnLeafIndex()),
+		CipherSuite:      g.CipherSuite(),
+		SenderDataSecret: g.EpochSecrets().SenderDataSecret,
+		SecretTree:       g.SecretTree(),
+	})
+	if err != nil {
+		t.Fatalf("framing.Encrypt: %v", err)
+	}
+	commit := framing.NewMLSMessagePrivate(pm).Marshal()
+	if err := alice.ProcessCommit(ctx, gid, commit); !errors.Is(err, framing.ErrOwnMessage) {
+		t.Fatalf("alice ProcessCommit(own private commit): err = %v, want framing.ErrOwnMessage", err)
+	}
+}
+
+func clientWelcomeWithSeparateTree(t *testing.T, joiner *Client) (welcomeBytes []byte, creator *group.Group, oldTree []byte) {
+	t.Helper()
+	cs := ciphersuite.MLS128DHKEMP256
+	cred, _, err := credentials.GenerateCredentialWithKey([]byte("alice"))
+	if err != nil {
+		t.Fatalf("GenerateCredentialWithKey: %v", err)
+	}
+	aliceKP, alicePriv, err := keypackages.Generate(cred, cs)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	groupID, err := group.NewGroupIDRandom()
+	if err != nil {
+		t.Fatalf("NewGroupIDRandom: %v", err)
+	}
+	creator, err = group.NewGroup(groupID, cs, aliceKP, alicePriv)
+	if err != nil {
+		t.Fatalf("NewGroup: %v", err)
+	}
+	oldTree = creator.MarshalRatchetTreeRFC()
+
+	bobKPBytes, err := joiner.FreshKeyPackageBytes(t.Context())
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	bobKP, err := keypackages.UnmarshalKeyPackage(bobKPBytes)
+	if err != nil {
+		t.Fatalf("UnmarshalKeyPackage: %v", err)
+	}
+	if _, err := creator.AddMember(bobKP); err != nil {
+		t.Fatalf("AddMember: %v", err)
+	}
+	sig := ciphersuite.NewSignaturePrivateKey(alicePriv.SignatureKey)
+	staged, err := creator.Commit(sig, sig.PublicKey(), nil)
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	joinerSecret := staged.JoinerSecret()
+	if err := creator.MergeCommit(staged); err != nil {
+		t.Fatalf("MergeCommit: %v", err)
+	}
+	welcome, err := creator.CreateWelcomeWithOpts([]*keypackages.KeyPackage{bobKP}, sig,
+		group.WithJoinerSecret(joinerSecret),
+		group.WithStagedCommit(staged),
+		group.WithGroupInfoOptions(group.WithRatchetTree(false)),
+	)
+	if err != nil {
+		t.Fatalf("CreateWelcomeWithOpts: %v", err)
+	}
+	return welcome.Marshal(), creator, oldTree
+}
+
+func TestJoinGroupReportsMissingRatchetTree(t *testing.T) {
+	bob := newGroupIDTestClient(t, "bob")
+	welcome, _, _ := clientWelcomeWithSeparateTree(t, bob)
+
+	if _, err := bob.JoinGroup(t.Context(), welcome); !errors.Is(err, group.ErrRatchetTreeMissing) {
+		t.Fatalf("JoinGroup: got %v, want ErrRatchetTreeMissing", err)
+	}
+	if _, err := bob.JoinGroupWithPSKs(t.Context(), welcome, nil); !errors.Is(err, group.ErrRatchetTreeMissing) {
+		t.Fatalf("JoinGroupWithPSKs: got %v, want ErrRatchetTreeMissing", err)
+	}
+}
+
+func TestJoinGroupWithRatchetTreeKeepsPendingKeyPackageAfterFailure(t *testing.T) {
+	bob := newGroupIDTestClient(t, "bob")
+	welcome, creator, oldTree := clientWelcomeWithSeparateTree(t, bob)
+
+	if _, err := bob.JoinGroupWithRatchetTree(t.Context(), welcome, []byte{0xff}, nil); !errors.Is(err, group.ErrRatchetTreeUnmarshal) {
+		t.Fatalf("join with malformed tree: got %v, want ErrRatchetTreeUnmarshal", err)
+	}
+	if _, err := bob.JoinGroupWithRatchetTree(t.Context(), welcome, oldTree, nil); !errors.Is(err, group.ErrTreeHashMismatch) {
+		t.Fatalf("join with previous epoch tree: got %v, want ErrTreeHashMismatch", err)
+	}
+	groupID, err := bob.JoinGroupWithRatchetTree(t.Context(), welcome, creator.MarshalRatchetTreeRFC(), nil)
+	if err != nil {
+		t.Fatalf("join with matching tree: %v", err)
+	}
+	if !bytes.Equal(groupID, creator.ID().AsSlice()) {
+		t.Fatal("joined group ID differs from the creator's group ID")
+	}
+	if !bytes.Equal(mustEpochAuthenticator(t, bob, groupID), creator.EpochAuthenticator()) {
+		t.Fatal("epoch authenticators differ after join")
+	}
+}
+
+// TestClientReInitJoinUnsupported checks that the resolver reports unsupported
+// reinitialization when the Client does not have the old group's ReInit.
+func TestClientReInitJoinUnsupported(t *testing.T) {
+	ctx := t.Context()
+	c, err := NewClient([]byte("alice-reinit"), ciphersuite.MLS128DHKEMP256)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	gid, err := c.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	_, err = c.resumptionContextResolver(ctx)(gid, 0, schedule.ResumptionUsageReinit)
+	if !errors.Is(err, ErrReInitJoinUnsupported) {
+		t.Fatalf("resolver(reinit): err = %v, want ErrReInitJoinUnsupported", err)
+	}
+}
+
+// TestClientBranchWelcomeRejectsStaleEpoch checks that JoinGroupWithPSKs reports
+// ErrWelcomeInvalidPSK when the old group has advanced past the named epoch.
+func TestClientBranchWelcomeRejectsStaleEpoch(t *testing.T) {
+	ctx := t.Context()
+	cs := ciphersuite.MLS128DHKEMP256
+	alice, err := NewClient([]byte("alice-branch"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(alice): %v", err)
+	}
+	charlie, err := NewClient([]byte("charlie-branch"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(charlie): %v", err)
+	}
+	kp, err := charlie.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	oldGID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	_, w, err := alice.InviteMember(ctx, oldGID, kp)
+	if err != nil {
+		t.Fatalf("InviteMember: %v", err)
+	}
+	if _, err := charlie.JoinGroup(ctx, w); err != nil {
+		t.Fatalf("JoinGroup(old): %v", err)
+	}
+	pskKey, pskSecret, err := charlie.ResumptionPSK(ctx, oldGID)
+	if err != nil {
+		t.Fatalf("ResumptionPSK: %v", err)
+	}
+	branchKP, err := charlie.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes(branch): %v", err)
+	}
+	_, _, branchWelcome, err := alice.Branch(ctx, oldGID, [][]byte{branchKP})
+	if err != nil {
+		t.Fatalf("Branch: %v", err)
+	}
+	// The old group moves on before Charlie joins the subgroup.
+	commit, err := alice.SelfUpdate(ctx, oldGID)
+	if err != nil {
+		t.Fatalf("SelfUpdate: %v", err)
+	}
+	if err := charlie.ProcessCommit(ctx, oldGID, commit); err != nil {
+		t.Fatalf("ProcessCommit: %v", err)
+	}
+	_, err = charlie.JoinGroupWithPSKs(ctx, branchWelcome, map[string][]byte{pskKey: pskSecret})
+	if !errors.Is(err, group.ErrWelcomeInvalidPSK) {
+		t.Fatalf("JoinGroupWithPSKs(branch PSK of a past epoch): err = %v, want ErrWelcomeInvalidPSK", err)
+	}
+}
+
+// TestSelfUpdateCommitsWithPathAndNoProposals checks that Client.SelfUpdate does not send an Update proposal
+// of its own, because the committer may not include its own Update (RFC 9420 §12.2, §12.4). It commits with no
+// proposals and an UpdatePath, which rotates the sender's leaf. The other member processes that commit and reaches
+// the same epoch, so the group keeps working afterwards.
+func TestSelfUpdateCommitsWithPathAndNoProposals(t *testing.T) {
+	ctx := context.Background()
+	cs := ciphersuite.MLS128DHKEMP256
+	alice, err := NewClient([]byte("alice"), cs)
+	if err != nil {
+		t.Fatalf("creating alice client: %v", err)
+	}
+	bob, err := NewClient([]byte("bob"), cs)
+	if err != nil {
+		t.Fatalf("creating bob client: %v", err)
+	}
+	bobKP, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("creating bob key package: %v", err)
+	}
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("creating group: %v", err)
+	}
+	_, bobWelcome, err := alice.InviteMember(ctx, groupID, bobKP)
+	if err != nil {
+		t.Fatalf("inviting bob: %v", err)
+	}
+	bobGroupID, err := bob.JoinGroup(ctx, bobWelcome)
+	if err != nil {
+		t.Fatalf("bob joining group: %v", err)
+	}
+
+	// The default cache strategy reloads the group from storage on every operation, so each state is
+	// read again after the operation that changes it.
+	before := loadGroupForTest(t, alice, groupID)
+	oldLeafKey := append([]byte(nil), before.MyLeafEncryptionKey()...)
+	oldEpoch := before.Epoch().AsUint64()
+
+	commit, err := alice.SelfUpdate(ctx, groupID)
+	if err != nil {
+		t.Fatalf("alice SelfUpdate: %v", err)
+	}
+
+	// The commit covers no proposals and carries an UpdatePath (RFC 9420 §12.4.1).
+	mlsMsg, err := framing.UnmarshalMLSMessage(commit)
+	if err != nil {
+		t.Fatalf("UnmarshalMLSMessage(SelfUpdate commit): %v", err)
+	}
+	pm, ok := mlsMsg.AsPublic()
+	if !ok {
+		t.Fatal("SelfUpdate commit is not a PublicMessage")
+	}
+	body, ok := pm.Content.Body.(framing.CommitBody)
+	if !ok {
+		t.Fatal("SelfUpdate commit has no commit body")
+	}
+	parsed, err := group.UnmarshalCommit(body.Data)
+	if err != nil {
+		t.Fatalf("UnmarshalCommit(SelfUpdate commit): %v", err)
+	}
+	if len(parsed.Proposals) != 0 {
+		t.Fatalf("SelfUpdate commit covers %d proposals, want none", len(parsed.Proposals))
+	}
+	if parsed.Path == nil {
+		t.Fatal("SelfUpdate commit has no UpdatePath")
+	}
+
+	// The sender's own leaf is rotated and the epoch advances.
+	after := loadGroupForTest(t, alice, groupID)
+	if bytes.Equal(oldLeafKey, after.MyLeafEncryptionKey()) {
+		t.Fatal("alice's leaf key did not change after SelfUpdate")
+	}
+	if got := after.Epoch().AsUint64(); got != oldEpoch+1 {
+		t.Fatalf("alice epoch after SelfUpdate = %d, want %d", got, oldEpoch+1)
+	}
+
+	// The other member processes the commit and reaches the same epoch, and messages cross both ways.
+	if err := bob.ProcessCommit(ctx, bobGroupID, commit); err != nil {
+		t.Fatalf("bob processing alice's SelfUpdate commit: %v", err)
+	}
+	bobAfter := loadGroupForTest(t, bob, bobGroupID)
+	if got := bobAfter.Epoch().AsUint64(); got != oldEpoch+1 {
+		t.Fatalf("bob epoch after processing SelfUpdate commit = %d, want %d", got, oldEpoch+1)
+	}
+	sent, err := alice.SendMessage(ctx, groupID, []byte("after self update"))
+	if err != nil {
+		t.Fatalf("alice sending post-update message: %v", err)
+	}
+	received, err := bob.ReceiveMessage(ctx, bobGroupID, sent)
+	if err != nil {
+		t.Fatalf("bob receiving post-update message: %v", err)
+	}
+	if string(received.Plaintext) != "after self update" {
+		t.Fatalf("unexpected plaintext after SelfUpdate: %q", received.Plaintext)
+	}
+}
+
+var cacheStrategies = []struct {
+	name     string
+	strategy CacheStrategy
+}{
+	{"CacheAlways", CacheAlways},
+	{"CacheNone", CacheNone},
+}
+
+func newGroupIDTestClient(t *testing.T, id string, opts ...ClientOption) *Client {
+	t.Helper()
+	c, err := NewClient([]byte(id), ciphersuite.MLS128DHKEMP256, opts...)
+	if err != nil {
+		t.Fatalf("NewClient(%s): %v", id, err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func mustEpoch(t *testing.T, c *Client, groupID []byte) uint64 {
+	t.Helper()
+	epoch, err := c.Epoch(context.Background(), groupID)
+	if err != nil {
+		t.Fatalf("Epoch: %v", err)
+	}
+	return epoch
+}
+
+func mustEpochAuthenticator(t *testing.T, c *Client, groupID []byte) []byte {
+	t.Helper()
+	auth, err := c.EpochAuthenticator(context.Background(), groupID)
+	if err != nil {
+		t.Fatalf("EpochAuthenticator: %v", err)
+	}
+	return auth
+}
+
+// TestStaleWelcomeForJoinedGroupIsRefused checks that a Welcome for a group the Client already participates in
+// is refused with ErrGroupExists and leaves the group where it was (RFC 9420 §12.4.3). The Welcome is an old one
+// for a KeyPackage that is still pending, so it decrypts: before, it replaced the group and moved it back from
+// epoch 3 to epoch 1.
+func TestStaleWelcomeForJoinedGroupIsRefused(t *testing.T) {
+	for _, cs := range cacheStrategies {
+		t.Run(cs.name, func(t *testing.T) {
+			ctx := context.Background()
+			alice := newGroupIDTestClient(t, "alice")
+			bob := newGroupIDTestClient(t, "bob", WithCacheStrategy(cs.strategy))
+
+			kpOld, err := bob.FreshKeyPackageBytes(ctx)
+			if err != nil {
+				t.Fatalf("FreshKeyPackageBytes(old): %v", err)
+			}
+			kpNew, err := bob.FreshKeyPackageBytes(ctx)
+			if err != nil {
+				t.Fatalf("FreshKeyPackageBytes(new): %v", err)
+			}
+			groupID, err := alice.CreateGroup(ctx)
+			if err != nil {
+				t.Fatalf("CreateGroup: %v", err)
+			}
+			_, welcomeOld, err := alice.InviteMember(ctx, groupID, kpOld)
+			if err != nil {
+				t.Fatalf("InviteMember(old): %v", err)
+			}
+			// Remove bob before inviting him again, so the second invitation is not a duplicate member.
+			if _, err := alice.RemoveMember(ctx, groupID, []byte("bob")); err != nil {
+				t.Fatalf("RemoveMember: %v", err)
+			}
+			_, welcomeNew, err := alice.InviteMember(ctx, groupID, kpNew)
+			if err != nil {
+				t.Fatalf("InviteMember(new): %v", err)
+			}
+			if _, err := bob.JoinGroup(ctx, welcomeNew); err != nil {
+				t.Fatalf("JoinGroup(new): %v", err)
+			}
+			if got := mustEpoch(t, bob, groupID); got != 3 {
+				t.Fatalf("bob epoch before the old Welcome = %d, want 3", got)
+			}
+			authBefore := mustEpochAuthenticator(t, bob, groupID)
+
+			if _, err := bob.JoinGroup(ctx, welcomeOld); !errors.Is(err, ErrGroupExists) {
+				t.Fatalf("JoinGroup(old Welcome of a joined group) = %v, want ErrGroupExists", err)
+			}
+			if got := mustEpoch(t, bob, groupID); got != 3 {
+				t.Fatalf("bob epoch after the old Welcome = %d, want 3", got)
+			}
+			if !bytes.Equal(mustEpochAuthenticator(t, bob, groupID), authBefore) {
+				t.Fatal("bob's group state changed after the refused Welcome")
+			}
+		})
+	}
+}
+
+// TestWelcomeForAnotherGroupKeepsExistingGroup checks the control of the uniqueness rule: a Welcome for a
+// group with a different ID is accepted, and the group the Client already has keeps its epoch.
+func TestWelcomeForAnotherGroupKeepsExistingGroup(t *testing.T) {
+	ctx := context.Background()
+	alice := newGroupIDTestClient(t, "alice")
+	bob := newGroupIDTestClient(t, "bob")
+
+	kp1, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes(1): %v", err)
+	}
+	kp2, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes(2): %v", err)
+	}
+	g1, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup(1): %v", err)
+	}
+	_, w1, err := alice.InviteMember(ctx, g1, kp1)
+	if err != nil {
+		t.Fatalf("InviteMember(1): %v", err)
+	}
+	if _, err := bob.JoinGroup(ctx, w1); err != nil {
+		t.Fatalf("JoinGroup(1): %v", err)
+	}
+	if _, err := bob.SelfUpdate(ctx, g1); err != nil {
+		t.Fatalf("SelfUpdate: %v", err)
+	}
+
+	g2, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup(2): %v", err)
+	}
+	_, w2, err := alice.InviteMember(ctx, g2, kp2)
+	if err != nil {
+		t.Fatalf("InviteMember(2): %v", err)
+	}
+	joined, err := bob.JoinGroup(ctx, w2)
+	if err != nil {
+		t.Fatalf("JoinGroup(2): %v", err)
+	}
+	if !bytes.Equal(joined, g2) {
+		t.Fatalf("JoinGroup(2) = %x, want %x", joined, g2)
+	}
+	if got := mustEpoch(t, bob, g1); got != 2 {
+		t.Fatalf("epoch of the first group = %d, want 2", got)
+	}
+}
+
+// TestCreateGroupWithExtensionsRefusesGroupIDInUse checks that CreateGroupWithExtensions refuses an ID of a
+// group the Client already has with ErrGroupExists and leaves that group intact, while a fresh ID is accepted.
+func TestCreateGroupWithExtensionsRefusesGroupIDInUse(t *testing.T) {
+	for _, cs := range cacheStrategies {
+		t.Run(cs.name, func(t *testing.T) {
+			ctx := context.Background()
+			bob := newGroupIDTestClient(t, "bob", WithCacheStrategy(cs.strategy))
+
+			groupID, err := bob.CreateGroup(ctx)
+			if err != nil {
+				t.Fatalf("CreateGroup: %v", err)
+			}
+			if _, err := bob.SelfUpdate(ctx, groupID); err != nil {
+				t.Fatalf("SelfUpdate: %v", err)
+			}
+			kp, err := bob.FreshKeyPackageBytes(ctx)
+			if err != nil {
+				t.Fatalf("FreshKeyPackageBytes: %v", err)
+			}
+			if _, err := bob.CreateGroupWithExtensions(ctx, groupID, kp, nil); !errors.Is(err, ErrGroupExists) {
+				t.Fatalf("CreateGroupWithExtensions(ID in use) = %v, want ErrGroupExists", err)
+			}
+			if got := mustEpoch(t, bob, groupID); got != 1 {
+				t.Fatalf("epoch after the refused create = %d, want 1", got)
+			}
+
+			fresh := []byte("fresh-group-id")
+			got, err := bob.CreateGroupWithExtensions(ctx, fresh, kp, nil)
+			if err != nil {
+				t.Fatalf("CreateGroupWithExtensions(fresh ID): %v", err)
+			}
+			if !bytes.Equal(got, fresh) {
+				t.Fatalf("CreateGroupWithExtensions(fresh ID) = %x, want %x", got, fresh)
+			}
+		})
+	}
+}
+
+// TestExternalJoinOfOwnGroupIsRefused checks that ExternalJoin, which is not a resync, refuses a GroupInfo of a
+// group the Client already participates in (RFC 9420 §12.4.3), and that the group does not change.
+func TestExternalJoinOfOwnGroupIsRefused(t *testing.T) {
+	ctx := context.Background()
+	alice := newGroupIDTestClient(t, "alice")
+	bob := newGroupIDTestClient(t, "bob")
+
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	kp, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	_, welcome, err := alice.InviteMember(ctx, groupID, kp)
+	if err != nil {
+		t.Fatalf("InviteMember: %v", err)
+	}
+	if _, err := bob.JoinGroup(ctx, welcome); err != nil {
+		t.Fatalf("JoinGroup: %v", err)
+	}
+	info, err := bob.GroupInfo(ctx, groupID)
+	if err != nil {
+		t.Fatalf("GroupInfo: %v", err)
+	}
+	before := mustEpochAuthenticator(t, alice, groupID)
+
+	if _, _, err := alice.ExternalJoin(ctx, info); !errors.Is(err, ErrGroupExists) {
+		t.Fatalf("ExternalJoin(own group) = %v, want ErrGroupExists", err)
+	}
+	if !bytes.Equal(mustEpochAuthenticator(t, alice, groupID), before) {
+		t.Fatal("alice's group changed after the refused ExternalJoin")
+	}
+}
+
+// TestExternalJoinOfCollidingGroupIDIsRefused checks that a GroupInfo of another group that reuses the ID of one
+// of the Client's groups is refused with ErrGroupExists.
+func TestExternalJoinOfCollidingGroupIDIsRefused(t *testing.T) {
+	ctx := context.Background()
+	alice := newGroupIDTestClient(t, "alice")
+	mallory := newGroupIDTestClient(t, "mallory")
+
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	kp, err := mallory.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	if _, err := mallory.CreateGroupWithExtensions(ctx, groupID, kp, nil); err != nil {
+		t.Fatalf("mallory CreateGroupWithExtensions: %v", err)
+	}
+	info, err := mallory.GroupInfo(ctx, groupID)
+	if err != nil {
+		t.Fatalf("GroupInfo: %v", err)
+	}
+	if _, _, err := alice.ExternalJoin(ctx, info); !errors.Is(err, ErrGroupExists) {
+		t.Fatalf("ExternalJoin(colliding group ID) = %v, want ErrGroupExists", err)
+	}
+}
+
+// failLeafKeyDeleteStore fails DeleteLeafEncryptionKeys while failDelete is set.
+type failLeafKeyDeleteStore struct {
+	*memorystore.Store
+	failDelete atomic.Bool
+}
+
+func (s *failLeafKeyDeleteStore) DeleteLeafEncryptionKeys(ctx context.Context, id *group.ID) error {
+	if s.failDelete.Load() {
+		return errors.New("injected: leaf key delete failed")
+	}
+	return s.Store.DeleteLeafEncryptionKeys(ctx, id)
+}
+
+// TestForgottenGroupDoesNotBlockRejoin checks that a group the Client left, whose cleanup did not finish, does
+// not count as a group the Client participates in: a later Welcome to the same group is accepted, and the
+// rejoined member agrees with the group.
+func TestForgottenGroupDoesNotBlockRejoin(t *testing.T) {
+	ctx := context.Background()
+	ms := memorystore.NewStore()
+	ks := &failLeafKeyDeleteStore{Store: ms}
+	alice := newGroupIDTestClient(t, "alice")
+	bob := newGroupIDTestClient(t, "bob", WithStorage(ms, ks))
+
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	kp, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	_, welcome, err := alice.InviteMember(ctx, groupID, kp)
+	if err != nil {
+		t.Fatalf("InviteMember: %v", err)
+	}
+	if _, err := bob.JoinGroup(ctx, welcome); err != nil {
+		t.Fatalf("JoinGroup: %v", err)
+	}
+
+	ks.failDelete.Store(true)
+	_, leaveErr := bob.LeaveGroup(ctx, groupID)
+	ks.failDelete.Store(false)
+	if leaveErr == nil {
+		t.Fatal("LeaveGroup succeeded although the leaf key deletion was made to fail")
+	}
+	if _, err := bob.Epoch(ctx, groupID); !errors.Is(err, ErrGroupNotFound) {
+		t.Fatalf("Epoch after leaving = %v, want ErrGroupNotFound", err)
+	}
+
+	if _, err := alice.RemoveMember(ctx, groupID, []byte("bob")); err != nil {
+		t.Fatalf("RemoveMember: %v", err)
+	}
+	kp2, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes(2): %v", err)
+	}
+	_, welcome2, err := alice.InviteMember(ctx, groupID, kp2)
+	if err != nil {
+		t.Fatalf("InviteMember(2): %v", err)
+	}
+	if _, err := bob.JoinGroup(ctx, welcome2); err != nil {
+		t.Fatalf("JoinGroup after leaving: %v", err)
+	}
+	if !bytes.Equal(mustEpochAuthenticator(t, bob, groupID), mustEpochAuthenticator(t, alice, groupID)) {
+		t.Fatal("bob's epoch authenticator after rejoining differs from alice's")
+	}
+}
+
+// barrierLoadStore holds LoadGroupState for the armed group ID until two calls have arrived, so two operations
+// that check the same ID both get past the store check before either registers the group.
+type barrierLoadStore struct {
+	*memorystore.Store
+	armed   []byte
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func (s *barrierLoadStore) LoadGroupState(ctx context.Context, groupID *group.ID) ([]byte, error) {
+	if bytes.Equal(groupID.AsSlice(), s.armed) {
+		s.arrived <- struct{}{}
+		select {
+		case <-s.release:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return s.Store.LoadGroupState(ctx, groupID)
+}
+
+// TestConcurrentCreatesOfSameGroupIDOneWins checks that when two CreateGroupWithExtensions calls for the same
+// free group ID both pass the store check, exactly one of them registers the group and the other gets
+// ErrGroupExists, instead of both succeeding and the second replacing the first.
+func TestConcurrentCreatesOfSameGroupIDOneWins(t *testing.T) {
+	for _, cs := range cacheStrategies {
+		t.Run(cs.name, func(t *testing.T) {
+			ctx := context.Background()
+			groupID := []byte("contested-group-id")
+			ms := memorystore.NewStore()
+			store := &barrierLoadStore{Store: ms, armed: groupID, arrived: make(chan struct{}, 2), release: make(chan struct{})}
+			bob := newGroupIDTestClient(t, "bob", WithStorage(store, ms), WithCacheStrategy(cs.strategy))
+			kps := make([][]byte, 2)
+			for i := range kps {
+				kp, err := bob.FreshKeyPackageBytes(ctx)
+				if err != nil {
+					t.Fatalf("FreshKeyPackageBytes: %v", err)
+				}
+				kps[i] = kp
+			}
+
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			for i := range kps {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					_, errs[i] = bob.CreateGroupWithExtensions(ctx, groupID, kps[i], nil)
+				}(i)
+			}
+			for range kps {
+				select {
+				case <-store.arrived:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the two creates did not both reach the store check")
+				}
+			}
+			close(store.release)
+			wg.Wait()
+
+			if (errs[0] == nil) == (errs[1] == nil) {
+				t.Fatalf("create 1 = %v, create 2 = %v, want exactly one success", errs[0], errs[1])
+			}
+			for _, err := range errs {
+				if err != nil && !errors.Is(err, ErrGroupExists) {
+					t.Fatalf("losing create returned %v, want ErrGroupExists", err)
+				}
+			}
+		})
+	}
+}
+
+// Tests for the fixes introduced:
+//
+//   1. WithX509Credential error propagation
+//   2. EventHandler panic recovery
+//   3. PendingCommitHandle / Close() race (requires -race flag)
+//   4. LeaveGroup documentation (behaviour unchanged, guarded by existing test)
+
+// ---------------------------------------------------------------------------
+// Fix 1 - WithX509Credential must surface errors from NewClient
+// ---------------------------------------------------------------------------
+
+// TestWithX509Credential_InvalidDER verifies that passing a syntactically
+// invalid DER blob to WithX509Credential causes NewClient to return a
+// descriptive error rather than silently falling back to the Basic credential
+// path and returning a confusing ErrEmptyIdentity.
+func TestWithX509Credential_InvalidDER(t *testing.T) {
+	t.Parallel()
+
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ECDSA key: %v", err)
+	}
+
+	_, err = NewClient(
+		[]byte(""), // empty identity - previously masked the real error
+		ciphersuite.MLS128DHKEMP256,
+		WithX509Credential([]byte("this is not a valid DER certificate"), privKey),
+	)
+	if err == nil {
+		t.Fatal("NewClient should have returned an error for an invalid DER certificate")
+	}
+
+	// The error must come from the X.509 path, not be the generic ErrEmptyIdentity.
+	if errors.Is(err, ErrEmptyIdentity) {
+		t.Fatalf("got ErrEmptyIdentity - the certificate error was swallowed and "+
+			"NewClient fell through to the Basic credential path: %v", err)
+	}
+
+	// The error message should reference the option so callers know where to look.
+	if !strings.Contains(err.Error(), "WithX509Credential") {
+		t.Errorf("error %q does not mention WithX509Credential; context unclear for callers", err)
+	}
+}
+
+// TestWithX509Credential_NilPrivateKey verifies that a nil private key is
+// rejected gracefully. The option function guards against nil and returns early,
+// so NewClient falls through - but with an empty identity that should still
+// produce a clear error rather than a panic.
+func TestWithX509Credential_NilPrivateKey(t *testing.T) {
+	t.Parallel()
+
+	certDER, _ := generateTestCertificate(t)
+
+	// nil key: the option skips setting credentialWithKey, NewClient uses Basic.
+	// With a non-empty identity this must succeed (Basic credential path).
+	_, err := NewClient(
+		[]byte("fallback-identity"),
+		ciphersuite.MLS128DHKEMP256,
+		WithX509Credential(certDER, nil),
+	)
+	if err != nil {
+		// The option silently no-ops on nil key; Basic path should succeed.
+		t.Fatalf("unexpected error with nil key (option should no-op): %v", err)
+	}
+}
+
+// TestWithX509Credential_EmptyCert verifies that an empty cert DER byte slice
+// causes the option to no-op, and NewClient continues with the Basic credential
+// path using the supplied identity.
+func TestWithX509Credential_EmptyCert(t *testing.T) {
+	t.Parallel()
+
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating ECDSA key: %v", err)
+	}
+
+	// Empty cert - option no-ops, Basic path used instead.
+	_, err = NewClient(
+		[]byte("alice"),
+		ciphersuite.MLS128DHKEMP256,
+		WithX509Credential([]byte{}, privKey),
+	)
+	if err != nil {
+		t.Fatalf("unexpected error with empty cert DER (option should no-op): %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Fix 2 - EventHandler panics must not crash the calling goroutine
+// ---------------------------------------------------------------------------
+
+// TestEventHandler_PanicRecovery verifies that an EventHandler that panics on
+// every invocation does not crash the process or leave the Client in a broken
+// state. After the panicking invite, the client must still be able to send and
+// receive messages.
+func TestEventHandler_PanicRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cs := ciphersuite.MLS128DHKEMP256
+
+	// Register a handler that always panics.
+	alice, err := NewClient([]byte("alice"), cs, WithEventHandler(func(GroupEvent) {
+		panic("deliberate panic in event handler")
+	}))
+	if err != nil {
+		t.Fatalf("NewClient(alice): %v", err)
+	}
+	bob, err := NewClient([]byte("bob"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(bob): %v", err)
+	}
+
+	bobKP, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+
+	// InviteMember triggers EventMemberJoined + EventEpochAdvanced - both fire
+	// the panicking handler. The test must not crash or deadlock.
+	_, welcome, err := alice.InviteMember(ctx, groupID, bobKP)
+	if err != nil {
+		t.Fatalf("InviteMember: %v", err)
+	}
+
+	// Give goroutines time to execute the handler (and panic-recover).
+	time.Sleep(50 * time.Millisecond)
+
+	bobGroupID, err := bob.JoinGroup(ctx, welcome)
+	if err != nil {
+		t.Fatalf("JoinGroup: %v", err)
+	}
+
+	// Alice's Client must still be operational after the handler panicked.
+	ct, err := alice.SendMessage(ctx, groupID, []byte("still works"))
+	if err != nil {
+		t.Fatalf("SendMessage after panicking handler: %v", err)
+	}
+	msg, err := bob.ReceiveMessage(ctx, bobGroupID, ct)
+	if err != nil {
+		t.Fatalf("ReceiveMessage after panicking handler: %v", err)
+	}
+	if string(msg.Plaintext) != "still works" {
+		t.Fatalf("plaintext = %q, want \"still works\"", msg.Plaintext)
+	}
+}
+
+// TestEventHandler_PanicIsIsolated verifies that panics from one event emission
+// do not prevent subsequent events from firing. Two separate invocations should
+// each independently reach the (panicking) handler.
+func TestEventHandler_PanicIsIsolated(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cs := ciphersuite.MLS128DHKEMP256
+
+	var mu sync.Mutex
+	callCount := 0
+
+	alice, err := NewClient([]byte("alice"), cs, WithEventHandler(func(GroupEvent) {
+		mu.Lock()
+		callCount++
+		mu.Unlock()
+		panic("deliberate panic")
+	}))
+	if err != nil {
+		t.Fatalf("NewClient(alice): %v", err)
+	}
+	bob, err := NewClient([]byte("bob"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(bob): %v", err)
+	}
+	carol, err := NewClient([]byte("carol"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(carol): %v", err)
+	}
+
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+
+	// First invite (fires EventMemberJoined + EventEpochAdvanced).
+	bobKP, _ := bob.FreshKeyPackageBytes(ctx)
+	_, bobWelcome, err := alice.InviteMember(ctx, groupID, bobKP)
+	if err != nil {
+		t.Fatalf("InviteMember(bob): %v", err)
+	}
+	_, err = bob.JoinGroup(ctx, bobWelcome)
+	if err != nil {
+		t.Fatalf("JoinGroup(bob): %v", err)
+	}
+
+	// Second invite (fires the same events again).
+	carolKP, _ := carol.FreshKeyPackageBytes(ctx)
+	_, _, err = alice.InviteMember(ctx, groupID, carolKP)
+	if err != nil {
+		t.Fatalf("InviteMember(carol): %v", err)
+	}
+
+	// Allow goroutines to complete.
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	got := callCount
+	mu.Unlock()
+
+	// Two invites × two events each = four calls (EventMemberJoined + EventEpochAdvanced
+	// for each). The count should be ≥ 2; if panics were silently stopping further
+	// dispatch the count would be 1.
+	if got < 2 {
+		t.Errorf("handler called %d times; panics appear to have stopped further dispatch (want ≥ 2)", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Fix 3 - PendingCommitHandle / Close() race
+// ---------------------------------------------------------------------------
+
+// TestStagedCommit_CloseWhileHandlePending verifies that calling Close()
+// concurrently with ConfirmPendingCommit does not produce a data race.
+//
+// Must be run with -race: go test -race -run TestStagedCommit_CloseWhileHandlePending
+func TestStagedCommit_CloseWhileHandlePending(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cs := ciphersuite.MLS128DHKEMP256
+
+	alice, err := NewClient([]byte("alice"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(alice): %v", err)
+	}
+	bob, err := NewClient([]byte("bob"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(bob): %v", err)
+	}
+
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+
+	bobKP, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	_, err = alice.ProposeAddMember(ctx, groupID, bobKP)
+	if err != nil {
+		t.Fatalf("ProposeAddMember: %v", err)
+	}
+
+	handle, err := alice.CommitPendingProposalsStaged(ctx, groupID)
+	if err != nil {
+		t.Fatalf("CommitPendingProposalsStaged: %v", err)
+	}
+
+	// Race: Close() and ConfirmPendingCommit() concurrently.
+	// Without the fix, Close() would close the store while persistGroup inside
+	// ConfirmPendingCommit was still running, triggering a data race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		// Small sleep so both goroutines have time to reach their critical path.
+		time.Sleep(time.Millisecond)
+		if err := alice.Close(); err != nil {
+			t.Logf("Close: %v (may be expected if Confirm ran first)", err)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		if _, err := alice.ConfirmPendingCommit(ctx, handle); err != nil {
+			t.Logf("ConfirmPendingCommit: %v (may be expected if Close ran first)", err)
+		}
+	}()
+
+	wg.Wait()
+	// No assertions beyond "did not crash or race". The -race detector is the
+	// enforcer here.
+}
+
+// TestStagedCommit_CloseWaitsForDiscard verifies the symmetric case: Close()
+// must wait for DiscardPendingCommit to finish before tearing down the store.
+func TestStagedCommit_CloseWaitsForDiscard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cs := ciphersuite.MLS128DHKEMP256
+
+	alice, err := NewClient([]byte("alice"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(alice): %v", err)
+	}
+	bob, err := NewClient([]byte("bob"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(bob): %v", err)
+	}
+
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+
+	bobKP, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	_, err = alice.ProposeAddMember(ctx, groupID, bobKP)
+	if err != nil {
+		t.Fatalf("ProposeAddMember: %v", err)
+	}
+
+	handle, err := alice.CommitPendingProposalsStaged(ctx, groupID)
+	if err != nil {
+		t.Fatalf("CommitPendingProposalsStaged: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		time.Sleep(time.Millisecond)
+		if err := alice.Close(); err != nil {
+			t.Logf("Close: %v", err)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		if err := alice.DiscardPendingCommit(ctx, handle); err != nil {
+			t.Logf("DiscardPendingCommit: %v", err)
+		}
+	}()
+
+	wg.Wait()
+}
+
+// TestStagedCommit_PendingHandlesCounterBalance verifies the WaitGroup
+// accounting: every CommitPendingProposalsStaged call must be balanced by
+// exactly one Confirm or Discard before Close() returns. If the counter were
+// wrong (e.g. Add without Done), Close() would block forever and the test
+// would time out.
+func TestStagedCommit_PendingHandlesCounterBalance(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cs := ciphersuite.MLS128DHKEMP256
+
+	alice, err := NewClient([]byte("alice"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(alice): %v", err)
+	}
+	bob, err := NewClient([]byte("bob"), cs)
+	if err != nil {
+		t.Fatalf("NewClient(bob): %v", err)
+	}
+
+	groupID, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+
+	bobKP, err := bob.FreshKeyPackageBytes(ctx)
+	if err != nil {
+		t.Fatalf("FreshKeyPackageBytes: %v", err)
+	}
+	_, err = alice.ProposeAddMember(ctx, groupID, bobKP)
+	if err != nil {
+		t.Fatalf("ProposeAddMember: %v", err)
+	}
+
+	handle, err := alice.CommitPendingProposalsStaged(ctx, groupID)
+	if err != nil {
+		t.Fatalf("CommitPendingProposalsStaged: %v", err)
+	}
+
+	// Discard the handle - this must call pendingHandles.Done().
+	if err := alice.DiscardPendingCommit(ctx, handle); err != nil {
+		t.Fatalf("DiscardPendingCommit: %v", err)
+	}
+
+	// Close must return promptly (no pending handles outstanding).
+	// If the WaitGroup counter was not decremented, this blocks forever.
+	done := make(chan struct{})
+	go func() {
+		_ = alice.Close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// pass
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() blocked - pendingHandles WaitGroup counter was not decremented by DiscardPendingCommit")
 	}
 }
