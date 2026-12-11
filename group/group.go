@@ -279,12 +279,13 @@ func (g *Group) DiscardPendingCommit() error {
 	if g.state != StatePendingCommit {
 		return fmt.Errorf("%w (state=%d)", ErrNoPendingCommit, g.state)
 	}
-	// The path keys of the discarded commit were never installed. They are erased here, and the keys of the
-	// current epoch, which are still in the tree, stay in place.
+	// The path keys and the epoch secrets of the discarded commit were never installed. They are erased here,
+	// and the keys of the current epoch, which are still in the tree, stay in place.
 	if g.pendingCommit != nil {
 		zeroPathKeys(g.pendingCommit.pathPrivKeys)
 		g.pendingCommit.pathPrivKeys = nil
 		g.pendingCommit.releaseRootPathSecret()
+		g.pendingCommit.releaseEpochSecrets()
 		g.pendingCommit.discarded = true
 	}
 	g.pendingCommit = nil
@@ -2862,13 +2863,14 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 	stagedCommit.pathPrivKeys = nil
 
 	// The staged commit of this group is superseded when another commit is merged, as DiscardPendingCommit
-	// would supersede it (RFC 9420 §14). Its path keys and its staged leaf key are then erased. They become the
-	// group's keys only when this group's own staged commit is the one merged.
+	// would supersede it (RFC 9420 §14). Its path keys, its epoch secrets and its staged leaf key are then
+	// erased. They become the group's only when this group's own staged commit is the one merged.
 	ownCommitMerged := g.pendingCommit != nil && stagedCommit == g.pendingCommit
 	if g.pendingCommit != nil && !ownCommitMerged {
 		zeroPathKeys(g.pendingCommit.pathPrivKeys)
 		g.pendingCommit.pathPrivKeys = nil
 		g.pendingCommit.releaseRootPathSecret()
+		g.pendingCommit.releaseEpochSecrets()
 		g.pendingCommit.discarded = true
 	}
 	// Apply the new leaf HPKE private key generated during Commit() now that the commit is confirmed.
