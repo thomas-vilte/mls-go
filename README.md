@@ -10,32 +10,12 @@
 
 <p align="center">
   <a href="https://pkg.go.dev/github.com/thomas-vilte/mls-go"><img src="https://pkg.go.dev/badge/github.com/thomas-vilte/mls-go.svg" alt="Go Reference"></a>
+  <a href="https://github.com/thomas-vilte/mls-go/releases/latest"><img src="https://img.shields.io/github/v/release/thomas-vilte/mls-go" alt="Latest release"></a>
   <a href="https://github.com/thomas-vilte/mls-go/actions/workflows/ci.yml"><img src="https://github.com/thomas-vilte/mls-go/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://codecov.io/gh/thomas-vilte/mls-go"><img src="https://codecov.io/gh/thomas-vilte/mls-go/branch/master/graph/badge.svg" alt="Coverage"></a>
+  <a href="https://codecov.io/gh/thomas-vilte/mls-go"><img src="https://codecov.io/gh/thomas-vilte/mls-go/branch/main/graph/badge.svg" alt="Coverage"></a>
   <a href="https://www.rfc-editor.org/rfc/rfc9420"><img src="https://img.shields.io/badge/RFC-9420-blue" alt="RFC 9420"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
 </p>
-
-## Performance
-
-Benchmarked on Intel Core i3-9100F (4 cores), linux/amd64, Go toolchain used by this repo.
-UpdatePath path-secret encryption runs in parallel (one goroutine per filtered copath level).
-
-| Operation       | 2 members | 10 members | 50 members | 100 members | 500 members |
-|-----------------|-----------|------------|------------|-------------|-------------|
-| Commit          | 468 us    | 1.15 ms    | 3.48 ms    | 6.80 ms     | 34.7 ms     |
-| JoinFromWelcome | 693 us    | 1.92 ms    | 8.08 ms    | 15.8 ms     | 77.7 ms     |
-| SendMessage     | 50.4 us   | 49.3 us    | 52.1 us    | 49.8 us     | 51.3 us     |
-| ReceiveMessage  | 87.3 us   | 87.9 us    | 89.8 us    | 89.3 us     | 90.5 us     |
-
-`Commit` and `JoinFromWelcome` scale with group size because they walk the ratchet
-tree. `SendMessage`/`ReceiveMessage` stay flat: each message only advances the
-sender's own secret tree ratchet, independent of how many other members are in
-the group.
-
-Run with: `go test ./group/... -run=^$ -bench=BenchmarkCommit -benchmem -count=5` and `go test ./group/... -run=^$ -bench=BenchmarkJoinFromWelcome -benchmem -count=5` (swap in `BenchmarkSendMessage` / `BenchmarkReceiveMessage` for the messaging rows).
-
-**Current status:** `v1.3.0` — stable, interop-verified.
 
 ## Why This Exists
 
@@ -56,6 +36,7 @@ Main packages, organized around the RFC 9420 spec:
 | `ciphersuite`     | AEAD, HPKE, HKDF, signatures, hash references                   |
 | `extensions`      | Extension types (ExternalSenders, RequiredCapabilities, …)      |
 | `framing`         | MLSMessage, PublicMessage, PrivateMessage wire format           |
+| `messages`        | Proposal, Commit and other MLS message structures               |
 | `schedule`        | Key schedule and MLS-Exporter (RFC 9420 §8)                     |
 | `secrettree`      | Per-sender secret tree ratchets                                 |
 | `treesync`        | Ratchet tree and TreeKEM                                        |
@@ -80,6 +61,20 @@ Core RFC 9420 protocol:
 
 All the boring validation stuff from the RFC is implemented too (varint encodings, required_capabilities checks, parent-hash chain verification, etc.). The interop tests verify correctness against mlspp and OpenMLS.
 
+### Cipher suites
+
+| Suite  | Name                                                | Status          |
+|--------|-----------------------------------------------------|-----------------|
+| 0x0001 | MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519        | Supported       |
+| 0x0002 | MLS_128_DHKEMP256_AES128GCM_SHA256_P256             | Supported       |
+| 0x0003 | MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 | Supported       |
+| 0x0004 | MLS_256_DHKEMX448_AES256GCM_SHA512_Ed448            | Not implemented |
+| 0x0005 | MLS_256_DHKEMP521_AES256GCM_SHA512_P521             | Supported       |
+| 0x0006 | MLS_256_DHKEMX448_CHACHA20POLY1305_SHA512_Ed448     | Not implemented |
+| 0x0007 | MLS_256_DHKEMP384_AES256GCM_SHA384_P384             | Not implemented |
+
+Suites 0x0004 and 0x0006 need X448 and Ed448, which are not in the Go standard library or `x/crypto`, and the library avoids other dependencies. Suite 0x0007 is not implemented yet. The Docker interop runs suites 1, 2 and 3.
+
 ## Interoperability
 
 Tested against other MLS implementations via Docker:
@@ -91,6 +86,8 @@ Tested against other MLS implementations via Docker:
 | OpenMLS cross | 1, 2, 3 | 12/12 PASS (subset; sequential mode required)            |
 
 Scenarios: `welcome_join`, `application`, `commit`, `external_join`, `external_proposals`, `reinit`, `branch`.
+
+The unit tests also run the official MLS test vectors from [mls-implementations](https://github.com/mlswg/mls-implementations): key schedule, secret tree, message protection, TreeKEM, tree operations and validation, Welcome, transcript hashes and the passive client vectors.
 
 ### OpenMLS Note
 
@@ -105,6 +102,12 @@ See `interop/README.md` for details on the supported subset and known
 unimplemented OpenMLS handlers.
 
 ## Quick Start
+
+```bash
+go get github.com/thomas-vilte/mls-go@latest
+```
+
+It needs Go 1.26 or later. If you are upgrading from v1.6.0 or earlier, read the breaking changes in [CHANGELOG.md](CHANGELOG.md) first.
 
 The recommended entry point is the `mls.Client` API.
 
@@ -160,6 +163,7 @@ client.ListMembers(ctx, groupID)    // active members with identity + signing ke
 client.CreateGroup(ctx)
 client.InviteMember(ctx, groupID, memberKPBytes)        // → commit, welcome
 client.JoinGroup(ctx, welcomeBytes)                     // → groupID
+client.JoinGroupWithRatchetTree(ctx, welcomeBytes, tree, nil) // tree sent apart from the Welcome
 client.ExternalJoin(ctx, groupInfoBytes)                // → groupID, commit
 client.RemoveMember(ctx, groupID, memberIdentity)       // → commit (not the caller's own identity)
 client.LeaveGroup(ctx, groupID)                         // → signed Remove proposal; local state deleted - see note below
@@ -169,6 +173,7 @@ client.ProposeAddMember(ctx, groupID, memberKPBytes)    // → signed PublicMess
 client.ProposeRemoveMember(ctx, groupID, memberIdentity)
 client.CommitPendingProposals(ctx, groupID)             // → commit, welcome (auto-merge)
 client.CancelPendingProposals(ctx, groupID)             // discard without committing
+client.ProcessPublicMessage(ctx, groupID, msgBytes)      // proposal or commit sent as a PublicMessage
 
 // RFC §14 staged commit (DS conflict-safe)
 handle, _  := client.CommitPendingProposalsStaged(ctx, groupID) // generate only, no state change
@@ -178,6 +183,7 @@ _           = client.DiscardPendingCommit(ctx, handle)          // DS rejected �
 
 // Maintenance
 client.SelfUpdate(ctx, groupID)                         // rotate leaf encryption key
+client.Branch(ctx, groupID, otherMemberKPs)             // → new subgroup with some of the members
 
 // Messaging
 client.SendMessage(ctx, groupID, plaintext)                         // → ciphertext
@@ -198,9 +204,6 @@ client.ProcessCommit(ctx, groupID, commitBytes)
 > to the other members. One of them removes this client by committing it (for example `ProcessPublicMessage`
 > followed by `CommitPendingProposals`), and the epoch advances with that commit. A member cannot remove itself
 > with a commit (RFC 9420 §12.2), so `RemoveMember` refuses the caller's own identity.
->
-> **Breaking change:** earlier versions returned a commit from `LeaveGroup`. Code that broadcast that commit
-> must now broadcast the returned proposal instead.
 
 ### Options
 
@@ -211,6 +214,8 @@ mls.NewClient(identity, cs,
     mls.WithX509Credential(certDER, privKey),       // X.509 instead of Basic
     mls.WithPaddingSize(32),                        // AEAD padding in bytes
     mls.WithCacheStrategy(mls.CacheAlways),         // keep state in memory
+    mls.WithExtensionHandler(handler),              // your own GroupContext extensions
+    mls.WithExternalResyncPolicy(policy),           // may an external join replace a member?
     mls.WithEventHandler(func(e mls.GroupEvent) {  // lifecycle callbacks
         // EventMemberJoined, EventMemberRemoved, EventEpochAdvanced,
         // EventMessageReceived, EventSelfUpdated
@@ -288,7 +293,7 @@ docker compose -f docker/docker-compose.yml build mls-go
 # Self-interop (all suites in parallel, ~8 min)
 ./docker/run-interop.sh self
 
-# Cross-interop against mlspp
+# Cross-interop against mlspp (one suite at a time)
 ./docker/run-interop.sh cross
 
 # Cross-interop against OpenMLS
@@ -301,9 +306,28 @@ SUITES="2" ./docker/run-interop.sh self
 RUN_STRESS=1 ./docker/run-interop.sh self
 ```
 
+## Performance
+
+Measured on v1.7.0 with an Intel Core i5-12400F (6 cores), windows/amd64 and Go 1.26, using cipher suite 0x0002. Each value is the median of 5 runs.
+
+| Operation       | 2 members | 10 members | 50 members | 100 members | 500 members |
+|-----------------|-----------|------------|------------|-------------|-------------|
+| Commit          | 384 us    | 972 us     | 2.76 ms    | 5.06 ms     | 24.8 ms     |
+| JoinFromWelcome | 397 us    | 943 us     | 3.77 ms    | 7.45 ms     | 36.7 ms     |
+| SendMessage     | 38.4 us   | 41.6 us    | 38.5 us    | 38.0 us     | 39.7 us     |
+| ReceiveMessage  | 82.0 us   | 80.7 us    | 80.5 us    | 81.1 us     | 78.7 us     |
+
+`Commit` and `JoinFromWelcome` grow with the group because they walk the ratchet tree. The UpdatePath encryption of a commit runs one goroutine per filtered copath level. `SendMessage` and `ReceiveMessage` stay flat: a message only advances the sender's own ratchet in the secret tree, no matter how many members the group has. They encrypt and decrypt a 1 KiB message.
+
+To run them:
+
+```bash
+go test ./group -run '^$' -bench 'Benchmark(Commit|JoinFromWelcome|SendMessage|ReceiveMessage)$' -benchmem -count=5
+```
+
 ## Security
 
-See [SECURITY.md](SECURITY.md) for deployment caveats, state encryption guidance, and known limitations.
+See [SECURITY.md](SECURITY.md) for deployment caveats, state encryption guidance, known limitations, and how to report a vulnerability privately.
 
 ## Integration Guide
 
