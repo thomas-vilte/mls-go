@@ -4,6 +4,84 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+Most of this release comes from a security review of the library against RFC 9420. The fixes mostly make a member reject input it used to accept, leave the group untouched when it does, or erase secrets it no longer needs. Some of them change the public API or the stored state, so check the breaking changes before upgrading. Numbers in parentheses are pull requests.
+
+### Breaking changes
+
+- `Client.LeaveGroup` returns a signed Remove proposal for the caller's own leaf instead of a Commit, because a Commit cannot remove its own committer (RFC 9420 §12.2). Deliver the proposal to the group; another member commits it, for example with `ProcessPublicMessage` followed by `CommitPendingProposals`. `LeaveGroup` still deletes the local state, and it no longer emits `EventMemberRemoved` or `EventEpochAdvanced`. `Client.RemoveMember` refuses the caller's own identity (#131).
+- `RequiredCapabilitiesExtension` has only the three vectors of RFC 9420 §11.1. The `ProtocolVersions` and `CipherSuites` fields and the `AddProtocolVersion`, `AddCipherSuite`, `HasProtocolVersion` and `HasCipherSuite` methods are removed; they had no effect on the encoding or on the checks (#135). A `required_capabilities` extension written by an earlier version, with five vectors, is refused (#122).
+- Every epoch has a confirmation tag, epoch 0 included (RFC 9420 §11). `UnmarshalGroupInfo` refuses a GroupInfo with an empty tag, such as an epoch 0 GroupInfo published by an earlier version, so it must be generated again (#149).
+- The serialized group state has a format version (`StateData.StateVersion`), now 3. States saved by earlier versions are migrated when they are loaded, but older releases cannot read a state written by this one. A state without a confirmation tag, or whose interim transcript hash does not follow from it, is refused (#149, #153, #181).
+- `CreateGroup`, `CreateGroupWithExtensions`, `JoinGroup`, `JoinGroupWithPSKs` and `ExternalJoin` return `ErrGroupExists` for a group ID that the Client already uses, instead of replacing that group (RFC 9420 §12.4.3). A `GroupStorage` must report a missing group with an error that matches `group.ErrGroupStateNotFound`; with a custom store that does not, creating and joining groups fail. The memory, file and `mlstest` stores already do. `group.Branch` and `Client.Branch` give the subgroup a new random group ID (#150).
+- A Welcome with a reinit or branch resumption PSK has to be checked against the old group (RFC 9420 §11.2, §11.3). `JoinFromWelcome` refuses it; use `JoinFromWelcomeWithOptions` with `WithResumptionContext` (see `NewResumptionContext`). `Client.JoinGroupWithPSKs` resolves a branch from its own store and returns `ErrReInitJoinUnsupported` for a reinitialized group. The first Commit of a reinit or branch group carries its PSK (#153).
+- Joining from a Welcome requires the ratchet tree, so the joiner can verify the tree hash and the GroupInfo signature (RFC 9420 §12.4.3.1). When the tree is delivered apart from the Welcome, use `Client.JoinGroupWithRatchetTree` or `group.WithExternalRatchetTree`. A Welcome without a tree fails with an error that wraps `group.ErrRatchetTreeMissing` (#163).
+- A member no longer decrypts its own PrivateMessage: the sender deletes the secrets of each generation it sends (RFC 9420 §9.2). `Client.ReceiveMessage`, `Client.ProcessCommit` and the `Group` receive functions return an error that wraps `framing.ErrOwnMessage`; drop the copies that the delivery service sends back. `framing.DecryptParams` has a new `OwnLeafIndex` field (#161).
+- `RatchetTreeExtension.Marshal` writes the encoding of RFC 9420 §12.4.3.3, and the decoders no longer read the old layout. Decode with `UnmarshalRatchetTreeExtensionWithCipherSuite` or `FromExtensionWithCipherSuite` (#170).
+- `Commit`, `CommitWithFormat` and `CommitWithContext` return `ErrInvalidProposal` when `externalPsks` is not empty, because a PSK enters the key schedule only through a PreSharedKey proposal (RFC 9420 §8.4). Such a Commit could not be processed by any other member (#179).
+- `DeriveKeyPairX25519` and `DeriveKeyPairP256` follow RFC 9180 §7.1.3 and derive other key pairs for the same input than before (#184).
+- `KeyPackage.Hash` returns the KeyPackageRef of RFC 9420 §5.2 instead of a plain SHA-256 of the KeyPackage (#183).
+
+### Security fixes
+
+**Secrets and the key schedule**
+
+- A new group draws a random `epoch_secret`, so its epoch 0 secrets can no longer be computed from public data (RFC 9420 §11) (#128).
+- After a commit, the secrets of the epoch that was left are erased; the history of past epochs keeps only what late messages need (#162). A derivation from an erased secret fails with `ciphersuite.ErrSecretErased` instead of using zeros (#187).
+- The resumption secrets of the group are kept apart from the PSKs the application loads, and only for the last five epochs (RFC 9420 §8.4, §8.6) (#181).
+- A staged commit that is discarded or superseded erases the secrets of the epoch it would have created (#193).
+- The confirmation tag mismatch error no longer contains `init_secret` or `commit_secret`.
+- A restored cipher suite 5 group derives its secrets with SHA-512, as the group it was saved from (#140).
+
+**Messages**
+
+- A ratchet jump is capped (`DefaultMaxForwardDistance`, 1000) before the AEAD is checked, and the sender signature is verified before a generation is consumed, so a forged message cannot burn the generation of the honest one (#117).
+- A consumed generation cannot be replayed, also after a reload (#127). A sequence number above 2^32-1 is refused instead of selecting generation 0 again (#160).
+- The sender leaf of a PrivateMessage is tied to the keys that decrypt it (#164). Public messages from external and `new_member_proposal` senders are checked against the group ID and epoch, and a member sender without a `membership_key` is refused (RFC 9420 §6, §6.2) (#166).
+- Padded handshake messages are parsed, and bytes after a message are refused (RFC 9420 §6.3.1) (#165). The body of an unauthenticated message is found in linear time (#126).
+
+**Commits and proposals**
+
+- A Commit that is rejected leaves the group unchanged; the private keys of its path are installed only when it is merged (RFC 9420 §12.4.2) (#132).
+- The proposal list rules of RFC 9420 §12.2 are enforced when a Commit is built and when it is received: no Update of the committer (#118), ReInit alone (#151), no Update and Remove of the same leaf and at most one GroupContextExtensions (#173), full PSK IDs (#152), and the key rules of Updates (#169) and Adds (#172).
+- An UpdatePath is required unless every proposal is add, psk or reinit (RFC 9420 §12.4) (#130). Its keys must not repeat a key of the tree (#177), every node key must be an HPKE public key (#168), and its leaf is checked like the leaf of an Update (#144).
+- An external Commit may only remove a leaf with the joiner's identity, and its proposals are validated (RFC 9420 §12.4.3.2) (#119). The joiner's leaf is checked like any new leaf (#180).
+- Received proposals are parsed strictly, an external sender may only send the types of RFC 9420 §12.1.8, and a proposal received twice is stored once (#141).
+- `required_capabilities` of a GroupContextExtensions proposal are checked against the members after the Commit (#174), and the payloads of `external_senders` and `required_capabilities` are validated (#178).
+- Adds and joins require the group cipher suite and `mls10` (#175, #114), and leaf capabilities have to cover the credential types and extensions in use (#176).
+- The X.509 certificate of an Add is bound to its `signature_key` on every path (RFC 9420 §5.3) (#120). `WithCredentialValidator` is applied (#142), and the Client's proposal policy and credential validator also review the proposals a Commit carries by value (#121).
+- `ValidateProposal` errors wrap `ErrInvalidProposal` (#192).
+
+**Joining and ratchet trees**
+
+- The ratchet tree received on join is validated: node types, parent keys, `unmerged_leaves` (#167), unique leaf keys (#144), parent hashes through blank ancestors (#159), the Welcome signer (#143) and the path keys derived from the Welcome (#177).
+- Tree sizes and leaf indexes are bounded before allocation (#133, #115), and parent hash verification no longer clones the tree per leaf (#171).
+- Top-level parsers refuse trailing bytes and malformed entries (#122). GREASE credential types are matched exactly, and unknown credential bodies are kept (#154).
+
+**Client and storage**
+
+- Leaving a group or being removed from it deletes the group state and, when the store implements `group.LeafKeyDeleter`, the leaf and signature keys (RFC 9420 §9.2). A removal returns `ErrRemovedFromGroup` (#124).
+- `storage.EncryptedStore` binds each blob to its group ID (#123).
+- A staged commit does not write a stale snapshot over newer state: `ConfirmPendingCommit` returns `ErrStalePendingCommit` (#145). Handles are resolved on every path (#146). Keys are written before the state, and `Close` waits for writes in progress (#147).
+- A restored state is checked against its ratchet tree, epoch secrets, secret tree and members (#156, #157, #158, #182), and references to locally signed proposals are restored (#155).
+- Group access is synchronized and a concurrent `Close` is handled (#113).
+
+### New API
+
+- `PendingCommitHandle.Export` and `group.StagedCommit.Export` derive an exporter secret of the epoch a staged commit creates, before it is confirmed (#193).
+- `mls.WithExtensionHandler` applies application extension handlers to every group of a Client; `Group.SetExtensionHandlers`, `group.WithJoinExtensionHandlers` and `ErrExtensionRejected` (#190).
+- `group.ExternalResyncPolicy` lets an application refuse an external commit that replaces a member, with `mls.WithExternalResyncPolicy`, `group.WithExternalResyncPolicy` and `Group.SetExternalResyncPolicy` (#189).
+- `Client.JoinGroupWithRatchetTree`, `group.WithExternalRatchetTree` (#163), `group.JoinFromWelcomeWithOptions`, `WithResumptionContext`, `NewResumptionContext` and `Group.BeginBranch` (#153).
+- `storage.WithRejectLegacyBlobs` (#123), `group.LeafKeyDeleter` (#124), `secrettree.Tree.SetMaxForwardDistance` (#117), `messages.KeyPackageRef` (#183) and `credentials.Credential.OpaqueData` (#154).
+
+### Other changes
+
+- `Client.SelfUpdate` rotates the leaf with the UpdatePath of a Commit without proposals, instead of committing an Update proposal of the caller (#118). `JoinGroup` returns the error of a Welcome that is for the Client but refused, instead of `ErrNoPendingKeyPackage` (#163, #190).
+- Deprecated: `extensions.UnmarshalRatchetTreeExtension` and `FromExtension` (#170), `messages.HashKeyPackage` (#183).
+- Application message padding still defaults to zero. Padding is optional in RFC 9420 §15.1, and a non-zero default would change the size of every message of groups that do not configure it. Set a padding size with `mls.WithPaddingSize`, `group.WithPaddingSize` or `Group.SetPaddingSize` to hide message lengths.
+- The Client writes the signature and leaf keys only when they change (#125). `storage/file` stores long group IDs and works on Windows (#182).
+- `CacheNone` and `CacheAlways` document what happens to a message of a past epoch that arrives after the next commit (#190).
+- CI runs the nested modules (#116), a Windows job (#182, #188) and `govulncheck` (#191). Interop tooling fixes (#129, #148, #185), the passive-client-random vector (#137), regression tests (#136), the DS example keeps its event stream open (#185), CONTRIBUTING describes the current workflow (#138), and the security issue form is replaced by the private reporting policy (#191).
+- Dependencies: `golang.org/x/crypto` v0.61.0 (#186), grpc in the interop modules (#112).
 
 ## [v1.6.0] - 2026-07-10
 
