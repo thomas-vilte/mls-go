@@ -55,7 +55,7 @@ func TestNewRatchetTreeInterleaved(t *testing.T) {
 		t.Errorf("Path goes beyond root: last node %d, root %d", lastNode, tree.Root())
 	}
 
-	t.Logf("✓ Interleaved representation working correctly")
+	t.Logf("Interleaved representation working correctly")
 	for i, node := range path {
 		t.Logf("  Path[%d] = node %d", i, node)
 	}
@@ -69,5 +69,5 @@ func TestTreeHashInterleaved(t *testing.T) {
 		t.Errorf("Expected 32-byte hash, got %d bytes", len(hash))
 	}
 
-	t.Logf("✓ TreeHash computed successfully")
+	t.Logf("TreeHash computed successfully")
 }

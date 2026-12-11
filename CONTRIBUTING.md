@@ -20,14 +20,14 @@ Standard Go conventions apply:
 **All code artifacts must be in English** — this is a public library:
 
 ```
-✅  ErrInvalidKeyLength
-❌  ErrLongitudInvalida
+Yes: ErrInvalidKeyLength
+No:  ErrLongitudInvalida
 
-✅  // Computes the epoch secret from the commit.
-❌  // Computa el epoch secret desde el commit.
+Yes: // Computes the epoch secret from the commit.
+No:  // Computa el epoch secret desde el commit.
 
-✅  return fmt.Errorf("failed to derive key: %w", err)
-❌  return fmt.Errorf("falló derivar key: %w", err)
+Yes: return fmt.Errorf("failed to derive key: %w", err)
+No:  return fmt.Errorf("falló derivar key: %w", err)
 ```
 
 This applies to variable names, error messages, comments, test names, and docs.
