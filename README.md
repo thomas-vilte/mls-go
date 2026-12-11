@@ -73,17 +73,17 @@ All the boring validation stuff from the RFC is implemented too (varint encoding
 | 0x0006 | MLS_256_DHKEMX448_CHACHA20POLY1305_SHA512_Ed448     | Not implemented |
 | 0x0007 | MLS_256_DHKEMP384_AES256GCM_SHA384_P384             | Not implemented |
 
-Suites 0x0004 and 0x0006 need X448 and Ed448, which are not in the Go standard library or `x/crypto`, and the library avoids other dependencies. Suite 0x0007 is not implemented yet. The Docker interop runs suites 1, 2 and 3.
+Suites 0x0004 and 0x0006 need X448 and Ed448, which are not in the Go standard library or `x/crypto`, and the library avoids other dependencies. Suite 0x0007 is not implemented yet. The Docker interop runs suites 1, 2, 3 and 5; against OpenMLS, which does not support suite 5 in its interop client, 1, 2 and 3.
 
 ## Interoperability
 
 Tested against other MLS implementations via Docker:
 
-| Target        | Suites  | Result     |
-|---------------|---------|------------|
-| mls-go self   | 1, 2, 3 | 21/21 PASS |
-| mlspp cross   | 1, 2, 3 | 21/21 PASS |
-| OpenMLS cross | 1, 2, 3 | 21/21 PASS |
+| Target        | Suites     | Result     |
+|---------------|------------|------------|
+| mls-go self   | 1, 2, 3, 5 | 28/28 PASS |
+| mlspp cross   | 1, 2, 3, 5 | 28/28 PASS |
+| OpenMLS cross | 1, 2, 3    | 21/21 PASS |
 
 Scenarios: `welcome_join`, `application`, `commit`, `external_join`, `external_proposals`, `reinit`, `branch`.
 

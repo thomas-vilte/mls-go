@@ -7,9 +7,16 @@ COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
 
 MODE="${1:-all}"
 CONFIG_ARG="${2:-all}"
-SUITES="${SUITES:-1 2 3}"
 RUN_STRESS="${RUN_STRESS:-}"
 CROSS_TARGET="${CROSS_TARGET:-mlspp}"
+# Cipher suites to run. mls-go and mlspp support 1, 2, 3 and 5; the OpenMLS
+# interop client only 1, 2 and 3. SUITES overrides both defaults.
+SELF_SUITES="${SUITES:-1 2 3 5}"
+if [ "$CROSS_TARGET" = openmls ]; then
+    CROSS_SUITES="${SUITES:-1 2 3}"
+else
+    CROSS_SUITES="${SUITES:-1 2 3 5}"
+fi
 # SEQUENTIAL=1 runs one cipher suite at a time instead of all in parallel.
 # Cross-interop targets (mlspp, openmls) don't reliably handle 3 concurrent
 # gRPC connections: their interop servers race on internal state IDs, which
@@ -181,6 +188,7 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "self" ]; then
     declare -a selected_self
     select_configs self selected_self
     SEQUENTIAL="$SEQUENTIAL_SELF"
+    SUITES="$SELF_SUITES"
     run_mode self "mls-go:50051" "mls-go:50051" "${selected_self[@]}"
 fi
 
@@ -188,6 +196,7 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "cross" ]; then
     declare -a selected_cross
     select_configs cross selected_cross
     SEQUENTIAL="$SEQUENTIAL_CROSS"
+    SUITES="$CROSS_SUITES"
     run_mode cross "mls-go:50051" "$CROSS_TARGET:50051" "${selected_cross[@]}"
 fi
 
