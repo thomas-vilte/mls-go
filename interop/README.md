@@ -53,6 +53,9 @@ The script supports these cipher suites:
 - `1` - `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`
 - `2` - `MLS_128_DHKEMP256_AES128GCM_SHA256_P256`
 - `3` - `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519`
+- `5` - `MLS_256_DHKEMP521_AES256GCM_SHA512_P521`
+
+Self-interop and the cross run against mlspp use all four. The OpenMLS interop client only supports `1`, `2` and `3`, so the run against OpenMLS uses those. Suite `5` adds about 25 minutes, so the interop workflow runs only `1`, `2` and `3` on pull requests and all of them on main, nightly and when started by hand.
 
 If you only want one suite:
 
