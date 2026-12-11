@@ -4,10 +4,11 @@ package group
 
 import (
 	"bytes"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/keypackages"
-	"testing"
 )
 
 // diagnosticMember is a member with its key package, private keys and signing key.

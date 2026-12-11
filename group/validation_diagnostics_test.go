@@ -5,6 +5,9 @@ package group
 import (
 	"bytes"
 	"errors"
+	"strings"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/extensions"
@@ -12,8 +15,6 @@ import (
 	"github.com/thomas-vilte/mls-go/internal/tls"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/treesync"
-	"strings"
-	"testing"
 )
 
 // Additional diagnostics for group input validation.

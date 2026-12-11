@@ -5,13 +5,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sort"
+	"sync"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/schedule"
 	"github.com/thomas-vilte/mls-go/treesync"
-	"sort"
-	"sync"
-	"testing"
 )
 
 // Tests for the private keys that a commit stages: the path keys of a rejected or discarded commit, the leaf

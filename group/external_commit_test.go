@@ -7,19 +7,19 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
-	"github.com/thomas-vilte/mls-go/ciphersuite"
-	"github.com/thomas-vilte/mls-go/credentials"
-	"github.com/thomas-vilte/mls-go/extensions"
-	mlsext "github.com/thomas-vilte/mls-go/extensions"
-	"github.com/thomas-vilte/mls-go/framing"
-	"github.com/thomas-vilte/mls-go/keypackages"
-	"github.com/thomas-vilte/mls-go/treesync"
 	"math/big"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/thomas-vilte/mls-go/ciphersuite"
+	"github.com/thomas-vilte/mls-go/credentials"
+	"github.com/thomas-vilte/mls-go/extensions"
+	"github.com/thomas-vilte/mls-go/framing"
+	"github.com/thomas-vilte/mls-go/keypackages"
+	"github.com/thomas-vilte/mls-go/treesync"
 )
 
 // externalCommitTestState is what a rejected external commit must leave unchanged on the receiving group.
@@ -925,7 +925,7 @@ func TestExternalCommit_RejectsTamperedRatchetTree(t *testing.T) {
 	// leaf's encryption key. This changes the tree's computed tree_hash while
 	// GroupContext.TreeHash (signed, untouched) still reflects the original.
 	for i, ext := range groupInfo.Extensions {
-		if ext.Type != mlsext.ExtensionTypeRatchetTree {
+		if ext.Type != extensions.ExtensionTypeRatchetTree {
 			continue
 		}
 		tree, err := treesync.UnmarshalTreeFromExtension(ext.Data, groupInfo.GroupContext.CipherSuite)

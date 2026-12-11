@@ -6,15 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
 	"github.com/thomas-vilte/mls-go/treesync"
-	"maps"
-	"strings"
-	"testing"
 )
 
 func TestStateSerialization_RoundTrip(t *testing.T) {

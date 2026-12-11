@@ -3,11 +3,12 @@ package group
 import (
 	"bytes"
 	"errors"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
-	"testing"
 )
 
 // TestBeginBranchQueuesInitialResumptionPSK checks that a new group with a chosen ID

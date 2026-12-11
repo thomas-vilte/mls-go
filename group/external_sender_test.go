@@ -3,13 +3,14 @@ package group
 import (
 	"bytes"
 	"errors"
+	"strings"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/framing"
 	itls "github.com/thomas-vilte/mls-go/internal/tls"
 	"github.com/thomas-vilte/mls-go/keypackages"
-	"strings"
-	"testing"
 )
 
 // buildExternalSendersExtData builds the ExternalSenders extension payload

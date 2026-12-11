@@ -3,12 +3,13 @@ package group
 import (
 	"bytes"
 	"errors"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
 	"github.com/thomas-vilte/mls-go/secrettree"
-	"testing"
 )
 
 // Tests for the epoch history eviction fix.

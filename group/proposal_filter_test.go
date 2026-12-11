@@ -3,13 +3,14 @@ package group
 import (
 	"bytes"
 	"errors"
+	"strings"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
 	"github.com/thomas-vilte/mls-go/treesync"
-	"strings"
-	"testing"
 )
 
 func createTestGroup(t *testing.T) (*Group, *keypackages.KeyPackage) {

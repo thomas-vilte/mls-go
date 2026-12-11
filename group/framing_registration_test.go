@@ -3,11 +3,12 @@ package group
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/internal/tls"
-	"os"
-	"testing"
 )
 
 // TestRegisteredDecodersFindBodyBoundary checks the body boundary of unauthenticated messages through the

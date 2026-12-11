@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/internal/tls"
 	"github.com/thomas-vilte/mls-go/keypackages"
-	"testing"
 )
 
 // stubHandler is a minimal ExtensionHandler for testing.

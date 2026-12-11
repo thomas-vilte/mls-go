@@ -5,12 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
-	"testing"
 )
 
 func makeReInitProposal(groupID []byte) *ReInitProposal {

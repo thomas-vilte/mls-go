@@ -6,14 +6,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/thomas-vilte/mls-go/ciphersuite"
-	"github.com/thomas-vilte/mls-go/credentials"
-	"github.com/thomas-vilte/mls-go/keypackages"
-	"github.com/thomas-vilte/mls-go/treesync"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/thomas-vilte/mls-go/ciphersuite"
+	"github.com/thomas-vilte/mls-go/credentials"
+	"github.com/thomas-vilte/mls-go/keypackages"
+	"github.com/thomas-vilte/mls-go/treesync"
 )
 
 // Helper: creates a 2-member group for Commit tests

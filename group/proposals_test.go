@@ -3,13 +3,14 @@ package group
 import (
 	"bytes"
 	"errors"
+	"strings"
+	"testing"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/internal/tls"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
-	"strings"
-	"testing"
 )
 
 func TestNewResumptionPSKProposal(t *testing.T) {

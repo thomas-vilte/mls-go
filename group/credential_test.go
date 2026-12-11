@@ -9,6 +9,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/framing"
@@ -17,10 +22,6 @@ import (
 	"github.com/thomas-vilte/mls-go/schedule"
 	"github.com/thomas-vilte/mls-go/secrettree"
 	"github.com/thomas-vilte/mls-go/treesync"
-	"math/big"
-	"strings"
-	"testing"
-	"time"
 )
 
 // credentialTestIdentity identifies the BasicCredential used in these tests.
