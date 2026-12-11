@@ -142,15 +142,10 @@ func (ct CredentialType) isGREASE() bool {
 //
 // # Which type to choose?
 //
-// **BasicCredential:**
-//   - ✅ Simple, lightweight
-//   - ✅ Perfect for user IDs
-//   - ❌ No cryptographic validation
+// **BasicCredential:** simple and lightweight, a good fit for user IDs, but the library does not validate the
+// identity cryptographically.
 //
-// **X509Credential:**
-//   - ✅ Full PKI validation
-//   - ✅ Verifiable chain of tgo
-//   - ❌ Heavier, more complex
+// **X509Credential:** full PKI validation with a verifiable chain of trust, but heavier and more complex.
 type Credential struct {
 	CredentialType CredentialType
 	Identity       []byte   // For BasicCredential: opaque identity
@@ -453,16 +448,16 @@ func (c *Credential) IdentityString() string {
 // # What is validated
 //
 // **BasicCredential:**
-//   - ✅ Non-empty identity
-//   - ✅ Identity <= 65535 bytes
+//   - Non-empty identity
+//   - Identity <= 65535 bytes
 //
 // **X509Credential:**
-//   - ✅ At least one certificate
-//   - ✅ All certificates are valid DER
-//   - ✅ End-entity certificate not expired
+//   - At least one certificate
+//   - All certificates are valid DER
+//   - End-entity certificate not expired
 //
 // **GREASE:**
-//   - ✅ Always valid (RFC 9420 §13.5)
+//   - Always valid (RFC 9420 §13.5)
 //
 // # Example
 //
@@ -505,9 +500,9 @@ func (c *Credential) validateBasic() error {
 // validateX509 validates an X509Credential.
 //
 // Checks:
-//   - ✅ At least one certificate present
-//   - ✅ All certificates are valid DER
-//   - ✅ End-entity certificate not expired
+//   - At least one certificate present
+//   - All certificates are valid DER
+//   - End-entity certificate not expired
 //
 // Note: Full chain validation requires trusted roots and is
 // application-specific. Use ValidateX509Chain for that.
@@ -552,11 +547,11 @@ func (c *Credential) validateX509() error {
 //
 // # What is validated
 //
-//   - ✅ Valid and complete chain
-//   - ✅ All certificates not expired
-//   - ✅ Valid cryptographic signatures
-//   - ✅ Trusted root
-//   - ✅ DNS name match (if provided)
+//   - Valid and complete chain
+//   - All certificates not expired
+//   - Valid cryptographic signatures
+//   - Trusted root
+//   - DNS name match (if provided)
 //
 // # Example
 //

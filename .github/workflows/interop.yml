@@ -205,7 +205,7 @@ jobs:
 
             const selfOk = '${{ needs.self-interop.result }}' === 'success';
             const crossOk = '${{ needs.cross-interop.result }}' === 'success';
-            const status = selfOk && crossOk ? '✅ all legs passed' : '❌ some legs failed';
+            const status = selfOk && crossOk ? 'all legs passed' : 'some legs failed';
 
             const body = [
               marker,

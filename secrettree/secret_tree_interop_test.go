@@ -66,16 +66,10 @@ func TestSecretTreeVectors(t *testing.T) {
 	for i, v := range vectors {
 		cs := ciphersuite.CipherSuite(v.CipherSuite)
 
-		// Solo testear cipher suites soportados
-		// CS=1: MLS_128_DHKEX255519_SHA256_Ed25519 (soportado, pero HPKE key schedule necesita fix)
-		// CS=2: MLS_128_DHKEMP256_AES128GCM_SHA256_P256 (implementado) ✅
-		// CS=3: MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (soportado, pero HPKE key schedule necesita fix)
+		// Only the cipher suites this library implements.
 		if !cs.IsSupported() {
 			continue
 		}
-
-		// All implemented cipher suites (CS1, CS2, CS3) are now fully supported
-		// including proper HPKE key schedule and AEAD dispatch.
 
 		t.Run(fmt.Sprintf("cs%d-v%d", v.CipherSuite, i), func(t *testing.T) {
 			testSecretTreeVector(t, v, cs)

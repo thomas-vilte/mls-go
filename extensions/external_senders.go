@@ -31,9 +31,9 @@ import (
 //
 // # Location
 //
-// - **KeyPackage**: No ❌
-// - **GroupInfo**: No ❌
-// - **GroupContext**: Yes ✅
+// - **KeyPackage**: No
+// - **GroupInfo**: No
+// - **GroupContext**: Yes
 //
 // # Purpose
 //
