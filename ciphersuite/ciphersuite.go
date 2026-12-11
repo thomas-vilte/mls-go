@@ -89,10 +89,10 @@ package ciphersuite
 
 import (
 	"crypto/ecdh"
+	"crypto/hpke"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/subtle"
-	"crypto/hpke"
 	"fmt"
 	"hash"
 )
