@@ -1,0 +1,42 @@
+name: Scheduled run failures
+
+# A failed scheduled run only shows up in the Actions tab. The OpenMLS image
+# build failed every week for two months before anyone noticed. This opens an
+# issue for the first failure of a workflow and adds a comment for each later
+# one, until the issue is closed.
+on:
+  workflow_run:
+    workflows: [Fuzz, Stress, Benchmarks, Interop, Build interop images, OSS Scanner image]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    name: Report failure
+    if: >-
+      github.event.workflow_run.event == 'schedule' &&
+      contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Scheduled run of ${{ github.event.workflow_run.name }} failed
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          number=$(gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title == env.TITLE) | .number' | head -n 1)
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Failed again: $RUN_URL (commit $SHA)."
+          else
+            gh issue create --title "$TITLE" --body "$RUN_URL failed on commit $SHA.
+
+          Later failures are added here as comments. Close the issue once it is fixed."
+          fi
