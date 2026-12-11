@@ -103,6 +103,7 @@ If something fails, the script prints the captured log for that case and exits n
 ## Notes
 
 - `docker/docker-compose.yml` starts `mlspp` with `-live 50051`, which is required for cross-interop.
+- `docker/Dockerfile.mlspp` builds mlspp at a fixed revision, `MLSPP_REV`, like OpenMLS. To test a newer mlspp, move it in a PR: the interop workflow builds the image from the PR when the Dockerfile changes.
 - `docker/Dockerfile.openmls` builds the OpenMLS interop client binary during the image build and runs the compiled binary directly at container startup. That keeps OpenMLS startup predictable and avoids recompiling the Rust project every time the container starts.
 - `interop/testrunner/main.go` is kept in this repository so the Docker runner image is built from local source, not from an external checkout.
 - The old local shell wrappers were removed on purpose. If someone needs interop results, they should get them from the Docker flow.
