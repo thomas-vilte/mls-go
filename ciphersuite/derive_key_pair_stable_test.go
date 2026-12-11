@@ -5,8 +5,10 @@ import (
 	"testing"
 )
 
-// TestDeriveKeyPairStable pins the output of DeriveKeyPair for a fixed IKM
-// across cipher suites. Phase 1 should not change these bytes.
+// TestDeriveKeyPairStable pins the public-key bytes that DeriveKeyPair
+// produces for a fixed IKM under each supported cipher suite. Phase 2
+// changes DeriveKeyPair's return type; this test fails if the bytes
+// change with it.
 func TestDeriveKeyPairStable(t *testing.T) {
 	ikm := make([]byte, 32)
 	for i := range ikm {
@@ -29,8 +31,7 @@ func TestDeriveKeyPairStable(t *testing.T) {
 				t.Fatalf("DeriveKeyPair: %v", err)
 			}
 			got := hex.EncodeToString(priv.PublicKey().Bytes())
-			t.Logf("%s: %s", tc.cs, got)
-			if tc.want != "" && got != tc.want {
+			if got != tc.want {
 				t.Errorf("DeriveKeyPair drifted:\n  got  %s\n  want %s", got, tc.want)
 			}
 		})

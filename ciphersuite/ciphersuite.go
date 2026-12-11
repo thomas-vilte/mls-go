@@ -223,9 +223,13 @@ func (cs CipherSuite) Curve() ecdh.Curve {
 // The returned hpke.KEM is the same KEM that crypto/hpke derives from
 // Curve(), but exposed through the interface that also carries PQ KEMs.
 // HPKEConfig().KEM holds the RFC 9180 KEM id, which hpke.NewKEM accepts
-// directly, so this is a lookup rather than a switch.
+// directly.
 func (cs CipherSuite) KEM() (hpke.KEM, error) {
-	return hpke.NewKEM(uint16(cs.HPKEConfig().KEM))
+	kem, err := hpke.NewKEM(uint16(cs.HPKEConfig().KEM))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %d", ErrUnsupportedSuite, cs)
+	}
+	return kem, nil
 }
 
 // SignatureScheme returns the signature scheme for the cipher suite (RFC 9420 §5.1.2).

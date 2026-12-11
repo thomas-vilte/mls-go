@@ -161,10 +161,6 @@ func DecryptWithLabel(
 	ciphertext *HPKECiphertext,
 	cs CipherSuite,
 ) ([]byte, error) {
-	curve := cs.Curve()
-	if curve == nil {
-		return nil, fmt.Errorf("%w: %d", ErrUnsupportedSuite, cs)
-	}
 	kem, err := cs.KEM()
 	if err != nil {
 		return nil, err
