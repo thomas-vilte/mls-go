@@ -146,6 +146,10 @@ type Group struct {
 	// credentialValidator is the policy set with WithCredentialValidator. The group consults it for
 	// each credential it admits (see validateAdmittedCredential). Nil applies no policy.
 	credentialValidator CredentialValidator
+
+	// externalResyncPolicy is the policy set with WithExternalResyncPolicy or SetExternalResyncPolicy. It decides
+	// whether an external commit may remove the member it resyncs. Nil follows RFC 9420 §12.4.3.2 alone.
+	externalResyncPolicy ExternalResyncPolicy
 }
 
 func (g *Group) setMyLeafEncryptionKey(key []byte) {
@@ -614,6 +618,7 @@ func NewGroup(
 		paddingSize:           cfg.paddingSize,
 		extensionHandlers:     cfg.extensionHandlers,
 		credentialValidator:   cfg.credentialValidator,
+		externalResyncPolicy:  cfg.externalResyncPolicy,
 	}
 
 	// Initialize secret tree
@@ -1806,6 +1811,7 @@ func (g *Group) processReceivedCommit(
 	// apply to it. An external commit follows the external Commit rules instead: its joiner is not a tree
 	// member yet, so the list is checked against the joiner's credential from the UpdatePath.
 	pf := NewProposalFilter(g.groupContext, LeafNodeIndex(senderLeafIdx), g.members, g.cipherSuite, g.ratchetTree)
+	pf.resyncPolicy = g.externalResyncPolicy
 	if g.epoch.AsUint64() == 0 {
 		pf.initialPSKUsage = g.initialPSKUsage
 	}
@@ -3626,6 +3632,7 @@ func NewGroupFromReInit(
 		paddingSize:           cfg.paddingSize,
 		extensionHandlers:     cfg.extensionHandlers,
 		credentialValidator:   cfg.credentialValidator,
+		externalResyncPolicy:  cfg.externalResyncPolicy,
 	}
 	group.secretTree, err = secrettree.NewTree(epochSecrets.EncryptionSecret, ratchetTree.NumLeaves, cs)
 	if err != nil {

@@ -74,6 +74,7 @@ type clientConfig struct {
 	logger              *slog.Logger
 	credentialHandlers  *CredentialHandlerRegistry
 	proposalPolicies    *ProposalPolicyRegistry
+	resyncPolicy        group.ExternalResyncPolicy
 	// x509CredErr holds any error produced by WithX509Credential so that
 	// NewClient can surface it rather than silently falling back to Basic credentials.
 	x509CredErr error
@@ -99,6 +100,18 @@ func WithCredentialValidator(v group.CredentialValidator) ClientOption {
 			return
 		}
 		cfg.credentialValidator = v
+	}
+}
+
+// WithExternalResyncPolicy sets the policy that decides whether an external commit may replace an existing
+// member. The Client applies it to every group it creates, joins, branches or loads.
+// See group.ExternalResyncPolicy.
+func WithExternalResyncPolicy(p group.ExternalResyncPolicy) ClientOption {
+	return func(cfg *clientConfig) {
+		if cfg == nil {
+			return
+		}
+		cfg.resyncPolicy = p
 	}
 }
 
@@ -472,6 +485,7 @@ type Client struct {
 	validator          group.CredentialValidator
 	credentialHandlers *CredentialHandlerRegistry
 	proposalPolicies   *ProposalPolicyRegistry
+	resyncPolicy       group.ExternalResyncPolicy
 	paddingSize        int
 	cacheStrategy      CacheStrategy
 
@@ -584,6 +598,7 @@ func NewClient(identity []byte, cs ciphersuite.CipherSuite, opts ...ClientOption
 		proposalPolicies:   cfg.proposalPolicies,
 		events:             cfg.eventHandler,
 		paddingSize:        cfg.paddingSize,
+		resyncPolicy:       cfg.resyncPolicy,
 		cacheStrategy:      cfg.cacheStrategy,
 		logger:             logger,
 		pendingKPs:         make(map[string]*pendingEntry),
@@ -648,7 +663,7 @@ func (c *Client) CreateGroup(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating group: %w", err)
 	}
-	g.SetPaddingSize(c.paddingSize)
+	c.configureGroup(g)
 	if err := c.saveNewGroup(ctx, g); err != nil {
 		return nil, err
 	}
@@ -681,7 +696,7 @@ func (c *Client) CreateGroupWithExtensions(ctx context.Context, groupIDBytes, ke
 	if err != nil {
 		return nil, fmt.Errorf("creating group with extensions: %w", err)
 	}
-	g.SetPaddingSize(c.paddingSize)
+	c.configureGroup(g)
 	if err := c.saveNewGroup(ctx, g); err != nil {
 		return nil, err
 	}
@@ -873,7 +888,7 @@ func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, ext
 			joinMatchErr = err
 			continue
 		}
-		g.SetPaddingSize(c.paddingSize)
+		c.configureGroup(g)
 		joinedGroup = g
 		matchKey = key
 		break
@@ -1698,7 +1713,7 @@ func (c *Client) deriveBranchLocked(ctx context.Context, oldGroup *group.Group, 
 	if err != nil {
 		return nil, fmt.Errorf("branching group: %w", err)
 	}
-	branchGroup.SetPaddingSize(c.paddingSize)
+	c.configureGroup(branchGroup)
 	return branchGroup, nil
 }
 
@@ -1754,7 +1769,7 @@ func (c *Client) ExternalJoin(ctx context.Context, groupInfoBytes []byte) (group
 	if err := c.validateGroupMembers(ctx, g); err != nil {
 		return nil, nil, err
 	}
-	g.SetPaddingSize(c.paddingSize)
+	c.configureGroup(g)
 	if err := c.saveNewGroup(ctx, g); err != nil {
 		return nil, nil, err
 	}
@@ -1824,7 +1839,7 @@ func (c *Client) loadGroupEntry(ctx context.Context, groupIDBytes []byte, entry 
 		return nil, ErrEmptyGroupID
 	}
 	if c.cacheStrategy == CacheAlways && entry.group != nil {
-		entry.group.SetPaddingSize(c.paddingSize)
+		c.configureGroup(entry.group)
 		return entry.group, nil
 	}
 	groupID := group.NewGroupID(cloneBytes(groupIDBytes))
@@ -1845,11 +1860,19 @@ func (c *Client) loadGroupEntry(ctx context.Context, groupIDBytes []byte, entry 
 		return nil, fmt.Errorf("%w: stored state is for group %x, requested group %x",
 			errStateGroupMismatch, g.ID().AsSlice(), groupIDBytes)
 	}
-	g.SetPaddingSize(c.paddingSize)
+	c.configureGroup(g)
 	if c.cacheStrategy == CacheAlways {
 		entry.group = g
 	}
 	return g, nil
+}
+
+// configureGroup applies the Client's group settings to g: the padding size and the external resync policy.
+// Neither is part of the stored state, so it runs every time the Client creates, joins, branches or loads a
+// group.
+func (c *Client) configureGroup(g *group.Group) {
+	g.SetPaddingSize(c.paddingSize)
+	g.SetExternalResyncPolicy(c.resyncPolicy)
 }
 
 // lockGroup locks the entry for groupID and loads its group. Every operation that
