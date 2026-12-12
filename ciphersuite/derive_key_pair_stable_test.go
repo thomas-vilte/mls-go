@@ -6,9 +6,8 @@ import (
 )
 
 // TestDeriveKeyPairStable pins the public-key bytes that DeriveKeyPair
-// produces for a fixed IKM under each supported cipher suite. Phase 2
-// changes DeriveKeyPair's return type; this test fails if the bytes
-// change with it.
+// produces for a fixed IKM under each supported cipher suite. The bytes
+// must not change; this test fails if they do.
 func TestDeriveKeyPairStable(t *testing.T) {
 	ikm := make([]byte, 32)
 	for i := range ikm {

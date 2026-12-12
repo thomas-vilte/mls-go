@@ -10,8 +10,9 @@ import (
 // TestHPKECompatibilityWithOneShot verifies that the stateful
 // NewSender/NewRecipient path in encryptWithLabelNative and
 // decryptWithLabelNative produces and consumes the same wire format as
-// the one-shot hpke.Seal and hpke.Open. Phase 1 must preserve the bytes
-// on the wire, only how the library splits them.
+// the one-shot hpke.Seal and hpke.Open. The native path must keep the
+// same wire format as the one-shot API; only how the library splits the
+// output differs.
 func TestHPKECompatibilityWithOneShot(t *testing.T) {
 	suites := []CipherSuite{
 		MLS128DHKEMX25519,
