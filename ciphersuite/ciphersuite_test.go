@@ -731,8 +731,7 @@ func TestSignable_Sign_Verify(t *testing.T) {
 }
 
 // TestHashAlgorithm_SHA384 verifies the SHA-384 constant, its string
-// representation, and its output size. No cipher suite uses it yet;
-// phase 3 adds the suites.
+// representation, and its output size.
 func TestHashAlgorithm_SHA384(t *testing.T) {
 	if got := SHA384.String(); got != "SHA384" {
 		t.Errorf("SHA384.String() = %q, want SHA384", got)

@@ -354,7 +354,7 @@ const (
 	SHA512 HashAlgorithm = 0x02
 
 	// SHA384 is SHA-384 (48 bytes output)
-	// Not used by any cipher suite today; added for the PQ draft in #134.
+	// Used by cipher suite 7 (not implemented).
 	SHA384 HashAlgorithm = 0x03
 )
 
@@ -527,26 +527,25 @@ func (k KEMAlgorithm) String() string {
 	}
 }
 
-// KDFAlgorithm identifies KDF algorithms for HPKE as defined in RFC 9180 §4.1.
+// KDFAlgorithm identifies KDF algorithms for HPKE as defined in RFC 9180 §7.2.
 type KDFAlgorithm uint16
 
 //goland:noinspection ALL
 const (
 	// HKDF_SHA256 is HKDF-SHA256 (32 bytes output)
-	// RFC 9180 §4.1: Used by cipher suites 1, 2, and 3
+	// RFC 9180 §7.2: Used by cipher suites 1, 2, and 3
 	//nolint:revive // RFC 9180 naming convention
 	HKDF_SHA256 KDFAlgorithm = 0x0001
 
-	// HKDF_SHA512 is HKDF-SHA512 (64 bytes output)
-	// RFC 9180 §4.1: Used by cipher suite 5
-	//nolint:revive // RFC 9180 naming convention
-	HKDF_SHA512 KDFAlgorithm = 0x0003
-
 	// HKDF_SHA384 is HKDF-SHA384 (48 bytes output)
-	// RFC 9180 §4.1. Not used by any cipher suite today; added for the
-	// PQ draft in #134.
+	// RFC 9180 §7.2: Used by cipher suite 7 (not implemented)
 	//nolint:revive // RFC 9180 naming convention
 	HKDF_SHA384 KDFAlgorithm = 0x0002
+
+	// HKDF_SHA512 is HKDF-SHA512 (64 bytes output)
+	// RFC 9180 §7.2: Used by cipher suite 5
+	//nolint:revive // RFC 9180 naming convention
+	HKDF_SHA512 KDFAlgorithm = 0x0003
 )
 
 func (k KDFAlgorithm) String() string {
