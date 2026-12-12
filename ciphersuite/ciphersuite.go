@@ -545,6 +545,7 @@ const (
 	// HKDF_SHA384 is HKDF-SHA384 (48 bytes output)
 	// RFC 9180 §4.1. Not used by any cipher suite today; added for the
 	// PQ draft in #134.
+	//nolint:revive // RFC 9180 naming convention
 	HKDF_SHA384 KDFAlgorithm = 0x0002
 )
 
