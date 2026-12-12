@@ -89,6 +89,7 @@ package ciphersuite
 
 import (
 	"crypto/ecdh"
+	"crypto/hpke"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/subtle"
@@ -215,6 +216,20 @@ func (cs CipherSuite) Curve() ecdh.Curve {
 	default:
 		return nil
 	}
+}
+
+// KEM returns the HPKE KEM for the cipher suite's KEM component.
+//
+// The returned hpke.KEM is the same KEM that crypto/hpke derives from
+// Curve(), but exposed through the interface that also carries PQ KEMs.
+// HPKEConfig().KEM holds the RFC 9180 KEM id, which hpke.NewKEM accepts
+// directly.
+func (cs CipherSuite) KEM() (hpke.KEM, error) {
+	kem, err := hpke.NewKEM(uint16(cs.HPKEConfig().KEM))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %d", ErrUnsupportedSuite, cs)
+	}
+	return kem, nil
 }
 
 // SignatureScheme returns the signature scheme for the cipher suite (RFC 9420 §5.1.2).

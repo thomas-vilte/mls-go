@@ -60,15 +60,15 @@ func EncryptWithLabel(
 	plaintext []byte,
 	cs CipherSuite,
 ) (*HPKECiphertext, error) {
-	curve := cs.Curve()
-	if curve == nil {
-		return nil, fmt.Errorf("%w: %d", ErrUnsupportedSuite, cs)
+	kem, err := cs.KEM()
+	if err != nil {
+		return nil, err
 	}
 	aead, err := hpkeAEAD(cs)
 	if err != nil {
 		return nil, err
 	}
-	return encryptWithLabelNative(publicKey, label, context, plaintext, curve, hpkeKDF(cs), aead)
+	return encryptWithLabelNative(publicKey, label, context, plaintext, kem, hpkeKDF(cs), aead)
 }
 
 // encryptWithLabelNative is the native implementation using crypto/hpke.
@@ -111,7 +111,7 @@ func encryptWithLabelNative(
 	label string,
 	context []byte,
 	plaintext []byte,
-	curve ecdh.Curve,
+	kem hpke.KEM,
 	kdf hpke.KDF,
 	aead hpke.AEAD,
 ) (*HPKECiphertext, error) {
@@ -120,35 +120,24 @@ func encryptWithLabelNative(
 	encContext := NewEncryptContext(label, context)
 	info := encContext.Marshal()
 
-	// Parse public key
-	pubKey, err := curve.NewPublicKey(publicKey)
+	pk, err := kem.NewPublicKey(publicKey)
 	if err != nil {
 		return nil, fmt.Errorf("parsing public key: %w", err)
 	}
-	pk, err := hpke.NewDHKEMPublicKey(pubKey)
+
+	enc, sender, err := hpke.NewSender(pk, kdf, aead, info)
 	if err != nil {
-		return nil, fmt.Errorf("creating HPKE public key: %w", err)
+		return nil, fmt.Errorf("HPKE NewSender: %w", err)
 	}
 
-	// Encrypt using HPKE Seal (RFC 9180 §4.1)
-	// Seal returns enc || ciphertext concatenated
-	encapsulatedAndCt, err := hpke.Seal(pk, kdf, aead, info, plaintext)
+	ct, err := sender.Seal(nil, plaintext)
 	if err != nil {
-		return nil, fmt.Errorf("HPKE seal: %w", err)
-	}
-
-	// Separate KEM output from ciphertext
-	// KEM output length depends on the curve:
-	// - X25519: 32 bytes
-	// - P-256: 65 bytes (uncompressed point: 0x04 || X || Y)
-	kemOutputLen := len(publicKey) // Same length as the public key
-	if len(encapsulatedAndCt) < kemOutputLen {
-		return nil, fmt.Errorf("HPKE output too short: %d bytes", len(encapsulatedAndCt))
+		return nil, fmt.Errorf("HPKE Seal: %w", err)
 	}
 
 	return &HPKECiphertext{
-		KEMOutput:  encapsulatedAndCt[:kemOutputLen],
-		Ciphertext: encapsulatedAndCt[kemOutputLen:],
+		KEMOutput:  enc,
+		Ciphertext: ct,
 	}, nil
 }
 
@@ -172,15 +161,15 @@ func DecryptWithLabel(
 	ciphertext *HPKECiphertext,
 	cs CipherSuite,
 ) ([]byte, error) {
-	curve := cs.Curve()
-	if curve == nil {
-		return nil, fmt.Errorf("%w: %d", ErrUnsupportedSuite, cs)
+	kem, err := cs.KEM()
+	if err != nil {
+		return nil, err
 	}
 	aead, err := hpkeAEAD(cs)
 	if err != nil {
 		return nil, err
 	}
-	return decryptWithLabelNative(privateKey, label, context, ciphertext, curve, hpkeKDF(cs), aead)
+	return decryptWithLabelNative(privateKey, label, context, ciphertext, kem, hpkeKDF(cs), aead)
 }
 
 // decryptWithLabelNative is the native implementation using crypto/hpke.
@@ -216,7 +205,7 @@ func decryptWithLabelNative(
 	label string,
 	context []byte,
 	ciphertext *HPKECiphertext,
-	curve ecdh.Curve,
+	kem hpke.KEM,
 	kdf hpke.KDF,
 	aead hpke.AEAD,
 ) ([]byte, error) {
@@ -226,24 +215,19 @@ func decryptWithLabelNative(
 	info := encContext.Marshal()
 
 	// Parse private key
-	privKey, err := curve.NewPrivateKey(privateKey)
+	sk, err := kem.NewPrivateKey(privateKey)
 	if err != nil {
 		return nil, fmt.Errorf("parsing private key: %w", err)
 	}
-	sk, err := hpke.NewDHKEMPrivateKey(privKey)
+
+	recipient, err := hpke.NewRecipient(ciphertext.KEMOutput, sk, kdf, aead, info)
 	if err != nil {
-		return nil, fmt.Errorf("creating HPKE private key: %w", err)
+		return nil, fmt.Errorf("HPKE NewRecipient: %w", err)
 	}
 
-	// Concatenate KEM output and ciphertext for HPKE Open
-	encapsulatedAndCt := make([]byte, 0, len(ciphertext.KEMOutput)+len(ciphertext.Ciphertext))
-	encapsulatedAndCt = append(encapsulatedAndCt, ciphertext.KEMOutput...)
-	encapsulatedAndCt = append(encapsulatedAndCt, ciphertext.Ciphertext...)
-
-	// Decrypt using HPKE Open (RFC 9180 §4.1)
-	plaintext, err := hpke.Open(sk, kdf, aead, info, encapsulatedAndCt)
+	plaintext, err := recipient.Open(nil, ciphertext.Ciphertext)
 	if err != nil {
-		return nil, fmt.Errorf("HPKE open: %w", err)
+		return nil, fmt.Errorf("HPKE Open: %w", err)
 	}
 
 	return plaintext, nil
