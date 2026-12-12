@@ -269,6 +269,8 @@ func Generate(
 	privKeys := &KeyPackagePrivateKeys{
 		InitKey:             initPrivKey,
 		EncryptionKey:       encPrivKey,
+		InitKeyRaw:          initPrivKey.Bytes(),
+		EncryptionKeyRaw:    encPrivKey.Bytes(),
 		SignatureKey:        credWithKey.PrivateKey,
 		Ed25519SignatureKey: credWithKey.Ed25519PrivateKey,
 	}
@@ -283,6 +285,12 @@ type KeyPackagePrivateKeys struct {
 	EncryptionKey       *ecdh.PrivateKey   // HPKE private key for TreeKEM (LeafNode.EncryptionKey)
 	SignatureKey        *ecdsa.PrivateKey  // nil for Ed25519 (CS1/CS3)
 	Ed25519SignatureKey ed25519.PrivateKey // non-nil for CS1/CS3
+
+	// Raw forms of the HPKE private keys. Populated alongside the concrete
+	// fields for the DHKEM suites; a suite that uses a non-ECDH KEM would
+	// populate only these. json:"-" because they hold private key material.
+	InitKeyRaw       []byte `json:"-"`
+	EncryptionKeyRaw []byte `json:"-"`
 }
 
 // GetSignaturePrivateKey returns a SignaturePrivateKey for either ECDSA or Ed25519.
@@ -291,6 +299,36 @@ func (k *KeyPackagePrivateKeys) GetSignaturePrivateKey() *ciphersuite.SignatureP
 		return ciphersuite.NewEd25519SignaturePrivateKey(k.Ed25519SignatureKey)
 	}
 	return newECDSASignaturePrivateKey(k.SignatureKey)
+}
+
+// InitKeyBytes returns the init private key as raw bytes. The raw field is
+// preferred when set; otherwise the concrete key is used. Returns (nil, nil)
+// when neither is set. Returns an error when both are set and disagree.
+// The returned slice is a copy, so a caller can wipe it without affecting
+// either field.
+func (k *KeyPackagePrivateKeys) InitKeyBytes() ([]byte, error) {
+	return resolveKeyBytes(k.InitKey, k.InitKeyRaw, "InitKey")
+}
+
+// EncryptionKeyBytes is InitKeyBytes for EncryptionKey.
+func (k *KeyPackagePrivateKeys) EncryptionKeyBytes() ([]byte, error) {
+	return resolveKeyBytes(k.EncryptionKey, k.EncryptionKeyRaw, "EncryptionKey")
+}
+
+func resolveKeyBytes(concrete *ecdh.PrivateKey, raw []byte, name string) ([]byte, error) {
+	switch {
+	case concrete == nil && len(raw) == 0:
+		return nil, nil
+	case concrete == nil:
+		return append([]byte(nil), raw...), nil
+	case len(raw) == 0:
+		return append([]byte(nil), concrete.Bytes()...), nil
+	default:
+		if !bytes.Equal(raw, concrete.Bytes()) {
+			return nil, fmt.Errorf("KeyPackagePrivateKeys.%s: raw and concrete disagree", name)
+		}
+		return append([]byte(nil), raw...), nil
+	}
 }
 
 // newECDSASignaturePrivateKey wraps an ecdsa.PrivateKey with the correct scheme

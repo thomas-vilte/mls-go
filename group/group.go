@@ -635,8 +635,14 @@ func NewGroup(
 	}
 
 	// Store our leaf encryption private key for TreeKEM decryption (RFC §10.1)
-	if privKeys != nil && privKeys.EncryptionKey != nil {
-		group.setMyLeafEncryptionKey(privKeys.EncryptionKey.Bytes())
+	if privKeys != nil {
+		encKeyBytes, err := privKeys.EncryptionKeyBytes()
+		if err != nil {
+			return nil, fmt.Errorf("reading leaf encryption key: %w", err)
+		}
+		if encKeyBytes != nil {
+			group.setMyLeafEncryptionKey(encKeyBytes)
+		}
 	}
 
 	// Add ourselves as a member
