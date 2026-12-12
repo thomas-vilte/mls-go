@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### New API
+
+- `CipherSuite.KEM` returns the suite's KEM as a `crypto/hpke` `hpke.KEM`, or an error wrapping `ErrUnsupportedSuite`. HPKE encryption and decryption now go through that interface, which crypto/hpke also uses for post-quantum KEMs, instead of an `ecdh.Curve` (#134). The wire format and the errors of `EncryptWithLabel` and `DecryptWithLabel` stay the same (#214).
+
 ## [v1.8.0] - 2026-12-11
 
 [v1.8.0]: https://github.com/thomas-vilte/mls-go/compare/v1.7.1...v1.8.0
