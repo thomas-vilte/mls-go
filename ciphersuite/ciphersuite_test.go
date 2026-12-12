@@ -729,3 +729,29 @@ func TestSignable_Sign_Verify(t *testing.T) {
 		t.Error("VerifyWithLabel should fail with wrong label")
 	}
 }
+
+// TestHashAlgorithm_SHA384 verifies the SHA-384 constant, its string
+// representation, and its output size. No cipher suite uses it yet;
+// phase 3 adds the suites.
+func TestHashAlgorithm_SHA384(t *testing.T) {
+	if got := SHA384.String(); got != "SHA384" {
+		t.Errorf("SHA384.String() = %q, want SHA384", got)
+	}
+	if got := SHA384.Size(); got != 48 {
+		t.Errorf("SHA384.Size() = %d, want 48", got)
+	}
+	if uint8(SHA384) != 0x03 {
+		t.Errorf("SHA384 = 0x%02x, want 0x03", uint8(SHA384))
+	}
+}
+
+// TestKDFAlgorithm_HKDF_SHA384 verifies the HKDF-SHA384 constant and its
+// string representation. The value 0x0002 matches RFC 9180 §7.2.
+func TestKDFAlgorithm_HKDF_SHA384(t *testing.T) {
+	if got := HKDF_SHA384.String(); got != "HKDF-SHA384" {
+		t.Errorf("HKDF_SHA384.String() = %q, want HKDF-SHA384", got)
+	}
+	if uint16(HKDF_SHA384) != 0x0002 {
+		t.Errorf("HKDF_SHA384 = 0x%04x, want 0x0002", uint16(HKDF_SHA384))
+	}
+}
