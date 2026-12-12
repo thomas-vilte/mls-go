@@ -324,7 +324,7 @@ func resolveKeyBytes(concrete *ecdh.PrivateKey, raw []byte, name string) ([]byte
 	case len(raw) == 0:
 		return append([]byte(nil), concrete.Bytes()...), nil
 	default:
-		if !bytes.Equal(raw, concrete.Bytes()) {
+		if !ciphersuite.EqualCT(raw, concrete.Bytes()) {
 			return nil, fmt.Errorf("KeyPackagePrivateKeys.%s: raw and concrete disagree", name)
 		}
 		return append([]byte(nil), raw...), nil

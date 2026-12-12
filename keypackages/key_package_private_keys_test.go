@@ -81,9 +81,12 @@ func TestEncryptionKeyBytes_Neither(t *testing.T) {
 
 func TestEncryptionKeyBytes_DoesNotAliasConcrete(t *testing.T) {
 	priv := newX25519(t)
-	orig := append([]byte(nil), priv.Bytes()...)
+	orig := priv.Bytes()
 	k := &KeyPackagePrivateKeys{EncryptionKey: priv}
-	got, _ := k.EncryptionKeyBytes()
+	got, err := k.EncryptionKeyBytes()
+	if err != nil {
+		t.Fatalf("EncryptionKeyBytes: %v", err)
+	}
 	got[0] ^= 0xff
 	if !bytes.Equal(priv.Bytes(), orig) {
 		t.Error("mutating the returned slice changed the concrete key")
@@ -92,10 +95,14 @@ func TestEncryptionKeyBytes_DoesNotAliasConcrete(t *testing.T) {
 
 func TestEncryptionKeyBytes_DoesNotAliasRaw(t *testing.T) {
 	raw := bytes.Repeat([]byte{0x42}, 32)
+	snapshot := bytes.Clone(raw)
 	k := &KeyPackagePrivateKeys{EncryptionKeyRaw: raw}
-	got, _ := k.EncryptionKeyBytes()
+	got, err := k.EncryptionKeyBytes()
+	if err != nil {
+		t.Fatalf("EncryptionKeyBytes: %v", err)
+	}
 	got[0] ^= 0xff
-	if !bytes.Equal(k.EncryptionKeyRaw, raw) {
+	if !bytes.Equal(k.EncryptionKeyRaw, snapshot) {
 		t.Error("mutating the returned slice changed the raw field")
 	}
 }
