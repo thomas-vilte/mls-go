@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
@@ -919,5 +920,48 @@ func TestUnmarshalGroupContextRejectsTrailingBytes(t *testing.T) {
 	}
 	if r.Remaining() != 1 {
 		t.Errorf("reader left %d bytes after the GroupContext, want 1", r.Remaining())
+	}
+}
+
+func TestJoinFromWelcome_MissingInitKey(t *testing.T) {
+	welcome, bob := newCipherSuiteTestWelcome(t, nil)
+	bob.priv.InitKey = nil
+	bob.priv.InitKeyRaw = nil
+
+	_, err := joinCipherSuiteTestWelcome(t, welcome, bob.kp, bob.priv)
+	if err == nil {
+		t.Fatal("expected error for missing init key")
+	}
+	if !strings.Contains(err.Error(), "init key not set") {
+		t.Errorf("err = %v, want init key not set", err)
+	}
+}
+
+func TestJoinFromWelcome_MismatchedEncryptionKey(t *testing.T) {
+	welcome, bob := newCipherSuiteTestWelcome(t, nil)
+	bob.priv.EncryptionKeyRaw = bytes.Repeat([]byte{0xff}, 32)
+
+	_, err := joinCipherSuiteTestWelcome(t, welcome, bob.kp, bob.priv)
+	if err == nil {
+		t.Fatal("expected error for mismatched encryption key")
+	}
+	if !strings.Contains(err.Error(), "reading leaf encryption key") {
+		t.Errorf("err = %v, want reading leaf encryption key", err)
+	}
+}
+
+func TestJoinFromWelcome_InitKeyFallback(t *testing.T) {
+	welcome, bob := newCipherSuiteTestWelcome(t, nil)
+	initBytes := bob.priv.InitKey.Bytes()
+
+	bob.priv.EncryptionKey = nil
+	bob.priv.EncryptionKeyRaw = nil
+
+	g, err := joinCipherSuiteTestWelcome(t, welcome, bob.kp, bob.priv)
+	if err != nil {
+		t.Fatalf("JoinFromWelcome: %v", err)
+	}
+	if !bytes.Equal(g.MyLeafEncryptionKey(), initBytes) {
+		t.Errorf("MyLeafEncryptionKey does not equal InitKey")
 	}
 }

@@ -791,6 +791,7 @@ func openWelcome(
 		&myEncryptedSecrets.EncryptedGroupSecrets,
 		welcome.CipherSuite,
 	)
+	secureZeroBytes(privKeyBytes)
 	if err != nil {
 		return nil, &ErrDecryptionFailed{Reason: "group secrets", Err: err}
 	}
