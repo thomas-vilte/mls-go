@@ -777,7 +777,13 @@ func openWelcome(
 	}
 
 	// Decrypt GroupSecrets with my HPKE private key
-	privKeyBytes := myPrivateKeys.InitKey.Bytes()
+	privKeyBytes, err := myPrivateKeys.InitKeyBytes()
+	if err != nil {
+		return nil, &ErrDecryptionFailed{Reason: "init key", Err: err}
+	}
+	if privKeyBytes == nil {
+		return nil, &ErrDecryptionFailed{Reason: "init key not set"}
+	}
 	secretsData, err := ciphersuite.DecryptWithLabel(
 		privKeyBytes,
 		"Welcome",
@@ -785,6 +791,7 @@ func openWelcome(
 		&myEncryptedSecrets.EncryptedGroupSecrets,
 		welcome.CipherSuite,
 	)
+	secureZeroBytes(privKeyBytes)
 	if err != nil {
 		return nil, &ErrDecryptionFailed{Reason: "group secrets", Err: err}
 	}
@@ -1118,10 +1125,18 @@ func joinFromWelcome(
 	}
 	group.proposalByRef = make(map[string]*Proposal)
 	// Store the leaf's private HPKE key to decrypt path secrets in commits.
-	if myPrivateKeys.EncryptionKey != nil {
-		group.setMyLeafEncryptionKey(myPrivateKeys.EncryptionKey.Bytes())
-	} else if myPrivateKeys.InitKey != nil {
-		group.setMyLeafEncryptionKey(myPrivateKeys.InitKey.Bytes())
+	encKeyBytes, err := myPrivateKeys.EncryptionKeyBytes()
+	if err != nil {
+		return nil, fmt.Errorf("reading leaf encryption key: %w", err)
+	}
+	if encKeyBytes == nil {
+		encKeyBytes, err = myPrivateKeys.InitKeyBytes()
+		if err != nil {
+			return nil, fmt.Errorf("reading init key: %w", err)
+		}
+	}
+	if encKeyBytes != nil {
+		group.setMyLeafEncryptionKey(encKeyBytes)
 	}
 	for id, pskBytes := range externalPsks {
 		group.cachedPsks[id] = append([]byte(nil), pskBytes...)
