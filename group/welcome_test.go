@@ -945,14 +945,19 @@ func TestJoinFromWelcome_MismatchedEncryptionKey(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for mismatched encryption key")
 	}
-	if !strings.Contains(err.Error(), "reading leaf encryption key") {
-		t.Errorf("err = %v, want reading leaf encryption key", err)
+	if !strings.Contains(err.Error(), "raw and concrete disagree") {
+		t.Errorf("err = %v, want raw and concrete disagree", err)
 	}
 }
 
 func TestJoinFromWelcome_InitKeyFallback(t *testing.T) {
 	welcome, bob := newCipherSuiteTestWelcome(t, nil)
 	initBytes := bob.priv.InitKey.Bytes()
+
+	// Drop the concrete init key and re-supply the same bytes as raw, so
+	// InitKeyBytes resolves through the raw-only path.
+	bob.priv.InitKey = nil
+	bob.priv.InitKeyRaw = append([]byte(nil), initBytes...)
 
 	bob.priv.EncryptionKey = nil
 	bob.priv.EncryptionKeyRaw = nil
@@ -962,6 +967,6 @@ func TestJoinFromWelcome_InitKeyFallback(t *testing.T) {
 		t.Fatalf("JoinFromWelcome: %v", err)
 	}
 	if !bytes.Equal(g.MyLeafEncryptionKey(), initBytes) {
-		t.Errorf("MyLeafEncryptionKey does not equal InitKey")
+		t.Errorf("MyLeafEncryptionKey does not equal the InitKey bytes")
 	}
 }
