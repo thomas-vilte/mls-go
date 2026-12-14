@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"strings"
 	"testing"
 
@@ -452,4 +453,123 @@ func mustNewCredential(t *testing.T) *credentials.Credential {
 		t.Fatalf("GenerateCredentialWithKey: %v", err)
 	}
 	return cwk.Credential
+}
+
+func TestNewExternalSender_NilCredential(t *testing.T) {
+	_, err := extensions.NewExternalSender(nil, &ecdsa.PublicKey{})
+	if err == nil {
+		t.Fatal("expected error for nil credential")
+	}
+	if !strings.Contains(err.Error(), "credential is nil") {
+		t.Errorf("err = %v, want credential is nil", err)
+	}
+}
+
+func TestNewExternalSender_Ed25519WrongLength(t *testing.T) {
+	cred := generateTestCredential(t)
+	_, err := extensions.NewExternalSender(cred, ed25519.PublicKey([]byte{1, 2, 3}))
+	if err == nil {
+		t.Fatal("expected error for short ed25519 key")
+	}
+}
+
+func TestNewExternalSender_UnsupportedKeyType(t *testing.T) {
+	cred := generateTestCredential(t)
+	_, err := extensions.NewExternalSender(cred, &rsa.PublicKey{})
+	if err == nil {
+		t.Fatal("expected error for unsupported key type")
+	}
+	if !strings.Contains(err.Error(), "unsupported public key type") {
+		t.Errorf("err = %v, want unsupported public key type", err)
+	}
+}
+
+// invalidECDSAKey returns a *ecdsa.PublicKey that ECDH() rejects. A nil
+// Curve is not one of the four standard curves, so ECDH reports "invalid
+// curve" before touching any coordinates.
+func invalidECDSAKey() *ecdsa.PublicKey {
+	return &ecdsa.PublicKey{}
+}
+
+func TestNewExternalSender_InvalidECDSA(t *testing.T) {
+	cred := generateTestCredential(t)
+	_, err := extensions.NewExternalSender(cred, invalidECDSAKey())
+	if err == nil {
+		t.Fatal("expected error for invalid ECDSA key")
+	}
+	if !strings.Contains(err.Error(), "converting ECDSA key") {
+		t.Errorf("err = %v, want converting ECDSA key", err)
+	}
+}
+
+func TestAddSender_InvalidECDSA(t *testing.T) {
+	ext := extensions.NewExternalSendersExtension()
+	cred := generateTestCredential(t)
+	err := ext.AddSender(extensions.ExternalSender{
+		Credential: cred,
+		PublicKey:  invalidECDSAKey(),
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid ECDSA key")
+	}
+}
+
+func TestExternalSender_ValidateInvalidECDSA(t *testing.T) {
+	cred := generateTestCredential(t)
+	sender := extensions.ExternalSender{
+		Credential:   cred,
+		SignatureKey: []byte{0x04}, // non-empty so the ECDH branch is reached
+		PublicKey:    invalidECDSAKey(),
+	}
+	err := sender.Validate()
+	if err == nil {
+		t.Fatal("expected error for invalid ECDSA key")
+	}
+	if !strings.Contains(err.Error(), "not usable for ECDH") {
+		t.Errorf("err = %v, want not usable for ECDH", err)
+	}
+}
+
+func TestFindSenderByPublicKey_NilAndInvalid(t *testing.T) {
+	ext := extensions.NewExternalSendersExtension()
+	if _, ok := ext.FindSenderByPublicKey(nil); ok {
+		t.Error("nil key should not match")
+	}
+	if _, ok := ext.FindSenderByPublicKey(invalidECDSAKey()); ok {
+		t.Error("invalid ECDSA key should not match")
+	}
+}
+
+func TestParseSingleExternalSender_Empty(t *testing.T) {
+	if _, err := extensions.ParseSingleExternalSender(nil); err == nil {
+		t.Fatal("expected error for empty input")
+	}
+}
+
+func TestParseSingleExternalSender_TruncatedKey(t *testing.T) {
+	// VL prefix claims 65 bytes, none follow.
+	if _, err := extensions.ParseSingleExternalSender([]byte{0x00, 0x41}); err == nil {
+		t.Fatal("expected error for truncated key")
+	}
+}
+
+func TestParseSingleExternalSender_TrailingBytes(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	ecdhKey, err := priv.PublicKey.ECDH()
+	if err != nil {
+		t.Fatalf("ECDH: %v", err)
+	}
+	cred := generateTestCredential(t)
+
+	w := tls.NewWriter()
+	w.WriteVLBytes(ecdhKey.Bytes())
+	w.WriteRaw(cred.Marshal())
+	w.WriteRaw([]byte{0xff, 0xff})
+
+	if _, err := extensions.ParseSingleExternalSender(w.Bytes()); err == nil {
+		t.Fatal("expected error for trailing bytes")
+	}
 }
