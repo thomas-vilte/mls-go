@@ -39,10 +39,11 @@ import (
 // (RFC 8410 §3), and whatever a future scheme defines.
 //
 // PublicKey is kept for callers that construct or inspect the concrete ECDSA
-// key. When set it must agree with SignatureKey; ExternalSender.Validate
-// enforces that, and AddSender fills SignatureKey from PublicKey if that is
-// the only field the caller set. Ed25519 and other non-ECDSA senders leave
-// PublicKey nil.
+// key. A sender can be built with SignatureKey set, or with only PublicKey
+// set; when only PublicKey is set, the signature key is derived from it on
+// read. When both are set they must agree, and Validate rejects a sender
+// where they disagree. Ed25519 and other non-ECDSA senders leave PublicKey
+// nil.
 //
 // # Location
 //
@@ -60,7 +61,7 @@ import (
 type ExternalSender struct {
 	Credential   *credentials.Credential
 	SignatureKey []byte           // RFC 9420 §12.1.8.1 source of truth
-	PublicKey    *ecdsa.PublicKey // compat; SignatureKey is authoritative
+	PublicKey    *ecdsa.PublicKey // compat; derived from it when SignatureKey is empty
 }
 
 // NewExternalSender constructs an ExternalSender from a credential and a
@@ -80,11 +81,14 @@ func NewExternalSender(cred *credentials.Credential, pub crypto.PublicKey) (Exte
 	sender := ExternalSender{Credential: cred}
 	switch k := pub.(type) {
 	case *ecdsa.PublicKey:
-		ecdhKey, err := k.ECDH()
+		if k == nil {
+			return ExternalSender{}, errors.New("public key is nil")
+		}
+		key, err := k.Bytes()
 		if err != nil {
 			return ExternalSender{}, fmt.Errorf("converting ECDSA key: %w", err)
 		}
-		sender.SignatureKey = ecdhKey.Bytes()
+		sender.SignatureKey = key
 		sender.PublicKey = k
 	case ed25519.PublicKey:
 		if len(k) != ed25519.PublicKeySize {
@@ -147,21 +151,21 @@ func NewExternalSendersExtension() *ExternalSendersExtension {
 // AddSender adds an external sender to the extension.
 //
 // If the sender has PublicKey set and SignatureKey empty, AddSender fills
-// SignatureKey from the ECDSA key. If both are set, Validate checks that they
-// agree. A sender with an empty SignatureKey is rejected.
+// SignatureKey from the public key and stores a copy, so the caller cannot
+// change it later. If both are set, Validate checks that they agree. A
+// sender with neither field set is rejected.
 func (e *ExternalSendersExtension) AddSender(sender ExternalSender) error {
 	if len(sender.SignatureKey) == 0 && sender.PublicKey != nil {
-		ecdhKey, err := sender.PublicKey.ECDH()
+		key, err := sender.PublicKey.Bytes()
 		if err != nil {
 			return fmt.Errorf("deriving signature key from public key: %w", err)
 		}
-		sender.SignatureKey = ecdhKey.Bytes()
+		sender.SignatureKey = key
 	}
-
 	if err := sender.Validate(); err != nil {
 		return fmt.Errorf("invalid sender: %w", err)
 	}
-
+	sender.SignatureKey = append([]byte(nil), sender.SignatureKey...)
 	e.Senders = append(e.Senders, sender)
 	return nil
 }
@@ -188,18 +192,18 @@ func (e *ExternalSendersExtension) FindSenderByPublicKey(pubKey *ecdsa.PublicKey
 		return nil, false
 	}
 
-	// Convert input key to ECDH for comparison
-	ecdhKey2, err2 := pubKey.ECDH()
-	if err2 != nil {
+	key, err := pubKey.Bytes()
+	if err != nil {
 		return nil, false
 	}
 
 	for i := range e.Senders {
-		if len(e.Senders[i].SignatureKey) > 0 {
-			// Compare using raw bytes
-			if bytes.Equal(e.Senders[i].SignatureKey, ecdhKey2.Bytes()) {
-				return &e.Senders[i], true
-			}
+		senderKey, err := e.Senders[i].signatureKey()
+		if err != nil {
+			continue
+		}
+		if bytes.Equal(senderKey, key) {
+			return &e.Senders[i], true
 		}
 	}
 	return nil, false
@@ -219,18 +223,19 @@ func (e *ExternalSendersExtension) FindSenderByPublicKey(pubKey *ecdsa.PublicKey
 // └─────────────────────────────────────────────────────────────┘
 // ```
 //
-// Validate must run before Marshal. An ExternalSender with an empty
-// SignatureKey would encode as a zero-length signature_key, which
-// RFC 9420 §12.1.8.1 does not allow, and Marshal has no error channel to
-// report it. AddSender and ToExtension are the entry points that enforce
-// this.
+// The signature key is taken from SignatureKey when set, and derived from
+// PublicKey otherwise. A sender with neither field set encodes as a
+// zero-length signature_key, which RFC 9420 §12.1.8.1 does not allow;
+// Validate rejects that sender, and ToExtension calls Validate before
+// Marshal.
 func (e *ExternalSendersExtension) Marshal() []byte {
 	buf := tls.NewWriter()
 
 	// senders<V>
 	sendersBuf := tls.NewWriter()
 	for _, sender := range e.Senders {
-		sendersBuf.WriteVLBytes(sender.SignatureKey)
+		key, _ := sender.signatureKey()
+		sendersBuf.WriteVLBytes(key)
 
 		// RFC 9420 §12.1.8.1 encodes Credential inline inside ExternalSender,
 		// without an extra vector-length wrapper.
@@ -384,32 +389,48 @@ func (e *ExternalSendersExtension) Validate() error {
 // # Validation Rules
 //
 // - Credential must not be nil and must be valid
-// - SignatureKey must not be empty
-// - If PublicKey is set, it must encode the same key as SignatureKey
+// - At least one of SignatureKey and PublicKey must be set
+// - If both are set, they must encode the same key
 func (s *ExternalSender) Validate() error {
 	if s.Credential == nil {
 		return errors.New("credential is nil")
 	}
-
-	if len(s.SignatureKey) == 0 {
-		return errors.New("signature_key is empty")
+	if _, err := s.signatureKey(); err != nil {
+		return err
 	}
-
-	if s.PublicKey != nil {
-		ecdhKey, err := s.PublicKey.ECDH()
-		if err != nil {
-			return fmt.Errorf("public key is not usable for ECDH: %w", err)
-		}
-		if !bytes.Equal(ecdhKey.Bytes(), s.SignatureKey) {
-			return errors.New("public key and signature key disagree")
-		}
-	}
-
 	if err := s.Credential.Validate(); err != nil {
 		return fmt.Errorf("invalid credential: %w", err)
 	}
 
 	return nil
+}
+
+// signatureKey returns the wire encoding of the sender's signature key.
+//
+// SignatureKey is used when set. When only PublicKey is set, the key is
+// derived from it without modifying the sender. If both are set they must
+// agree. An invalid public key or a disagreement is reported as an error.
+func (s *ExternalSender) signatureKey() ([]byte, error) {
+	if len(s.SignatureKey) == 0 {
+		if s.PublicKey == nil {
+			return nil, errors.New("signature_key is empty")
+		}
+		key, err := s.PublicKey.Bytes()
+		if err != nil {
+			return nil, fmt.Errorf("invalid public key: %w", err)
+		}
+		return key, nil
+	}
+	if s.PublicKey != nil {
+		key, err := s.PublicKey.Bytes()
+		if err != nil {
+			return s.SignatureKey, fmt.Errorf("invalid public key: %w", err)
+		}
+		if !bytes.Equal(key, s.SignatureKey) {
+			return s.SignatureKey, errors.New("public key and signature key disagree")
+		}
+	}
+	return s.SignatureKey, nil
 }
 
 // Len returns the number of external senders.
@@ -438,10 +459,12 @@ func (e *ExternalSendersExtension) Equal(other *ExternalSendersExtension) bool {
 
 // Equal compares two ExternalSenders for equality.
 //
-// SignatureKey is a public key, so bytes.Equal is sufficient. SECURITY.md's
-// constant-time rule applies to secret material only; the KeyPackagePrivateKeys
-// helpers in keypackages use ciphersuite.EqualCT for that reason, but the
-// comparison here is over a value the whole group already knows.
+// Each sender's key is resolved by signatureKey: SignatureKey when set,
+// otherwise derived from PublicKey. SignatureKey is a public key, so
+// bytes.Equal is sufficient. SECURITY.md's constant-time rule applies to
+// secret material only; the KeyPackagePrivateKeys helpers in keypackages use
+// ciphersuite.EqualCT for that reason, but the comparison here is over a
+// value the whole group already knows.
 func (s *ExternalSender) Equal(other *ExternalSender) bool {
 	if s == nil || other == nil {
 		return s == other
@@ -451,7 +474,9 @@ func (s *ExternalSender) Equal(other *ExternalSender) bool {
 		return false
 	}
 
-	return bytes.Equal(s.SignatureKey, other.SignatureKey)
+	a, _ := s.signatureKey()
+	b, _ := other.signatureKey()
+	return bytes.Equal(a, b)
 }
 
 // ExtensionType returns the type code for this extension.
@@ -461,9 +486,9 @@ func (e *ExternalSendersExtension) ExtensionType() ExtensionType {
 
 // ToExtension converts this to a generic Extension.
 //
-// ToExtension calls Validate first, so an ExternalSender with an empty
-// SignatureKey fails here rather than producing an extension whose
-// signature_key is zero-length.
+// ToExtension calls Validate first, so an ExternalSender with neither
+// SignatureKey nor PublicKey fails here rather than producing an extension
+// whose signature_key is zero-length.
 func (e *ExternalSendersExtension) ToExtension() (*Extension, error) {
 	if err := e.Validate(); err != nil {
 		return nil, fmt.Errorf("external senders extension: %w", err)
