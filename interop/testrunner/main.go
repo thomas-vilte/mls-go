@@ -562,6 +562,11 @@ func NewClientPool(configs []string) (*ClientPool, error) {
 
 func (p *ClientPool) Close() {
 	for _, c := range p.clients {
+		// NewClientPool calls Close when a connection fails partway through,
+		// so the slots after the failing one are still nil.
+		if c == nil || c.conn == nil {
+			continue
+		}
 		_ = c.conn.Close()
 	}
 }
