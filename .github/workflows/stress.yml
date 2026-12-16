@@ -52,3 +52,9 @@ jobs:
           RUN_STRESS: '1'
           CROSS_TARGET: ${{ matrix.target }}
         run: ./docker/run-interop.sh ${{ matrix.mode }}
+
+      # The containers are gone by now, but the kernel log still says whether
+      # the OOM killer stopped one of the servers.
+      - name: Kernel OOM messages
+        if: failure()
+        run: sudo dmesg -T | grep -iE 'out of memory|oom-kill|killed process' | tail -20 || true
