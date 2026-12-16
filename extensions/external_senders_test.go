@@ -3,12 +3,16 @@ package extensions_test
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
+	"strings"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/extensions"
+	"github.com/thomas-vilte/mls-go/internal/tls"
 )
 
 // generateTestCredential creates a test credential.
@@ -100,11 +104,17 @@ func TestExternalSendersExtension_FindSender(t *testing.T) {
 func TestExternalSendersExtension_ToExtension(t *testing.T) {
 	ext := extensions.NewExternalSendersExtension()
 	cred := generateTestCredential(t)
-	sender := extensions.ExternalSender{
-		Credential: cred,
-		PublicKey:  nil,
+	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
 	}
-	ext.Senders = append(ext.Senders, sender)
+
+	// Direct append with only PublicKey set: v1.x supports this, and
+	// Marshal/Validate derive the signature key from PublicKey.
+	ext.Senders = append(ext.Senders, extensions.ExternalSender{
+		Credential: cred,
+		PublicKey:  &privKey.PublicKey,
+	})
 
 	genericExt, err := ext.ToExtension()
 	if err != nil {
@@ -190,17 +200,12 @@ func TestExternalSendersExtension_AddSenderInvalid(t *testing.T) {
 // bypassing AddSender validation for testing internal parse paths.
 func newExtWithKey(t *testing.T, privKey *ecdsa.PrivateKey) []byte {
 	t.Helper()
-	ecdhKey, err := privKey.ECDH()
-	if err != nil {
-		t.Fatalf("ECDH: %v", err)
-	}
 	cred := credentials.NewBasicCredentialFromString("sender")
 	ext := extensions.NewExternalSendersExtension()
 	ext.Senders = append(ext.Senders, extensions.ExternalSender{
 		Credential: cred,
 		PublicKey:  &privKey.PublicKey,
 	})
-	_ = ecdhKey
 	return ext.Marshal()
 }
 
@@ -270,6 +275,7 @@ func TestUnmarshalExternalSenders_RoundTrip(t *testing.T) {
 	})
 
 	data := orig.Marshal()
+
 	got, err := extensions.UnmarshalExternalSendersExtension(data)
 	if err != nil {
 		t.Fatalf("Unmarshal: %v", err)
@@ -279,5 +285,313 @@ func TestUnmarshalExternalSenders_RoundTrip(t *testing.T) {
 	}
 	if !got.Senders[0].PublicKey.Equal(&privKey.PublicKey) {
 		t.Error("public key mismatch after round-trip")
+	}
+}
+
+func TestNewExternalSender_Ed25519RoundTrip(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	cred := mustNewCredential(t)
+
+	sender, err := extensions.NewExternalSender(cred, pub)
+	if err != nil {
+		t.Fatalf("NewExternalSender: %v", err)
+	}
+	if sender.PublicKey != nil {
+		t.Error("Ed25519 sender has a non-nil PublicKey")
+	}
+	if !bytes.Equal(sender.SignatureKey, pub) {
+		t.Error("SignatureKey does not equal the Ed25519 key")
+	}
+
+	ext := extensions.NewExternalSendersExtension()
+	if err := ext.AddSender(sender); err != nil {
+		t.Fatalf("AddSender: %v", err)
+	}
+	wire, err := ext.ToExtension()
+	if err != nil {
+		t.Fatalf("ToExtension: %v", err)
+	}
+
+	got, err := extensions.UnmarshalExternalSendersExtension(wire.Data)
+	if err != nil {
+		t.Fatalf("UnmarshalExternalSendersExtension: %v", err)
+	}
+	if len(got.Senders) != 1 {
+		t.Fatalf("got %d senders, want 1", len(got.Senders))
+	}
+	if !bytes.Equal(got.Senders[0].SignatureKey, pub) {
+		t.Error("round-tripped SignatureKey does not match")
+	}
+	if got.Senders[0].PublicKey != nil {
+		t.Error("round-tripped Ed25519 sender has a non-nil PublicKey")
+	}
+}
+
+func TestNewExternalSender_P521RoundTrip(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	cred := mustNewCredential(t)
+
+	sender, err := extensions.NewExternalSender(cred, &priv.PublicKey)
+	if err != nil {
+		t.Fatalf("NewExternalSender: %v", err)
+	}
+	if len(sender.SignatureKey) != 133 {
+		t.Errorf("SignatureKey length = %d, want 133", len(sender.SignatureKey))
+	}
+
+	ext := extensions.NewExternalSendersExtension()
+	if err := ext.AddSender(sender); err != nil {
+		t.Fatalf("AddSender: %v", err)
+	}
+	wire, err := ext.ToExtension()
+	if err != nil {
+		t.Fatalf("ToExtension: %v", err)
+	}
+	got, err := extensions.UnmarshalExternalSendersExtension(wire.Data)
+	if err != nil {
+		t.Fatalf("UnmarshalExternalSendersExtension: %v", err)
+	}
+	if !bytes.Equal(got.Senders[0].SignatureKey, sender.SignatureKey) {
+		t.Error("P-521 SignatureKey did not round-trip")
+	}
+	if got.Senders[0].PublicKey != nil {
+		t.Error("133-byte P-521 went through the P-256 parser and populated PublicKey")
+	}
+}
+
+func TestExternalSender_ValidateMismatchedFields(t *testing.T) {
+	priv1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	priv2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	cred := mustNewCredential(t)
+
+	ecdh1, _ := priv1.PublicKey.ECDH()
+	sender := extensions.ExternalSender{
+		Credential:   cred,
+		SignatureKey: ecdh1.Bytes(),
+		PublicKey:    &priv2.PublicKey, // different key
+	}
+	err := sender.Validate()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "disagree") {
+		t.Errorf("err = %v, want disagree", err)
+	}
+}
+
+func TestExternalSender_OffCurveRejected(t *testing.T) {
+	cred := mustNewCredential(t)
+	// 65 bytes starting with 0x04 but not on P-256: X=1, Y=1.
+	bad := make([]byte, 65)
+	bad[0] = 0x04
+	bad[32] = 0x01
+	bad[64] = 0x01
+
+	sender := extensions.ExternalSender{
+		Credential:   cred,
+		SignatureKey: bad,
+	}
+	ext := extensions.NewExternalSendersExtension()
+	if err := ext.AddSender(sender); err != nil {
+		t.Fatalf("AddSender: %v", err)
+	}
+	data := ext.Marshal()
+	if !bytes.Contains(data, bad) {
+		t.Error("key bytes not found in marshaled extension")
+	}
+	_, err := extensions.UnmarshalExternalSendersExtension(data)
+	if err == nil {
+		t.Error("expected off-curve error")
+	}
+}
+
+func TestParseSingleExternalSender_Ed25519(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	cred := mustNewCredential(t)
+
+	w := tls.NewWriter()
+	w.WriteVLBytes(pub)
+	w.WriteRaw(cred.Marshal())
+
+	sender, err := extensions.ParseSingleExternalSender(w.Bytes())
+	if err != nil {
+		t.Fatalf("ParseSingleExternalSender: %v", err)
+	}
+	if !bytes.Equal(sender.SignatureKey, pub) {
+		t.Error("SignatureKey does not match")
+	}
+	if sender.PublicKey != nil {
+		t.Error("Ed25519 sender has a non-nil PublicKey")
+	}
+}
+
+func TestToExtension_RejectsEmptyKey(t *testing.T) {
+	cred := mustNewCredential(t)
+	ext := extensions.NewExternalSendersExtension()
+	ext.Senders = []extensions.ExternalSender{{Credential: cred}}
+	if _, err := ext.ToExtension(); err == nil {
+		t.Fatal("expected error for empty SignatureKey")
+	}
+}
+
+func mustNewCredential(t *testing.T) *credentials.Credential {
+	t.Helper()
+	cwk, _, err := credentials.GenerateCredentialWithKey([]byte("sender"))
+	if err != nil {
+		t.Fatalf("GenerateCredentialWithKey: %v", err)
+	}
+	return cwk.Credential
+}
+
+func TestNewExternalSender_NilCredential(t *testing.T) {
+	_, err := extensions.NewExternalSender(nil, &ecdsa.PublicKey{})
+	if err == nil {
+		t.Fatal("expected error for nil credential")
+	}
+	if !strings.Contains(err.Error(), "credential is nil") {
+		t.Errorf("err = %v, want credential is nil", err)
+	}
+}
+
+func TestNewExternalSender_Ed25519WrongLength(t *testing.T) {
+	cred := generateTestCredential(t)
+	_, err := extensions.NewExternalSender(cred, ed25519.PublicKey([]byte{1, 2, 3}))
+	if err == nil {
+		t.Fatal("expected error for short ed25519 key")
+	}
+}
+
+func TestNewExternalSender_UnsupportedKeyType(t *testing.T) {
+	cred := generateTestCredential(t)
+	_, err := extensions.NewExternalSender(cred, &rsa.PublicKey{})
+	if err == nil {
+		t.Fatal("expected error for unsupported key type")
+	}
+	if !strings.Contains(err.Error(), "unsupported public key type") {
+		t.Errorf("err = %v, want unsupported public key type", err)
+	}
+}
+
+// invalidECDSAKey returns a *ecdsa.PublicKey that PublicKey.Bytes() rejects.
+// A nil Curve is not one of the four standard curves, so Bytes reports an
+// unsupported curve.
+func invalidECDSAKey() *ecdsa.PublicKey {
+	return &ecdsa.PublicKey{}
+}
+
+func TestNewExternalSender_InvalidECDSA(t *testing.T) {
+	cred := generateTestCredential(t)
+	_, err := extensions.NewExternalSender(cred, invalidECDSAKey())
+	if err == nil {
+		t.Fatal("expected error for invalid ECDSA key")
+	}
+	if !strings.Contains(err.Error(), "converting ECDSA key") {
+		t.Errorf("err = %v, want converting ECDSA key", err)
+	}
+}
+
+func TestAddSender_InvalidECDSA(t *testing.T) {
+	ext := extensions.NewExternalSendersExtension()
+	cred := generateTestCredential(t)
+	err := ext.AddSender(extensions.ExternalSender{
+		Credential: cred,
+		PublicKey:  invalidECDSAKey(),
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid ECDSA key")
+	}
+}
+
+func TestExternalSender_ValidateInvalidECDSA(t *testing.T) {
+	cred := generateTestCredential(t)
+	sender := extensions.ExternalSender{
+		Credential:   cred,
+		SignatureKey: []byte{0x04}, // non-empty so the ECDH branch is reached
+		PublicKey:    invalidECDSAKey(),
+	}
+	err := sender.Validate()
+	if err == nil {
+		t.Fatal("expected error for invalid ECDSA key")
+	}
+	if !strings.Contains(err.Error(), "invalid public key") {
+		t.Errorf("err = %v, want invalid public key", err)
+	}
+}
+
+func TestFindSenderByPublicKey_NilAndInvalid(t *testing.T) {
+	ext := extensions.NewExternalSendersExtension()
+	if _, ok := ext.FindSenderByPublicKey(nil); ok {
+		t.Error("nil key should not match")
+	}
+	if _, ok := ext.FindSenderByPublicKey(invalidECDSAKey()); ok {
+		t.Error("invalid ECDSA key should not match")
+	}
+}
+
+func TestParseSingleExternalSender_Empty(t *testing.T) {
+	if _, err := extensions.ParseSingleExternalSender(nil); err == nil {
+		t.Fatal("expected error for empty input")
+	}
+}
+
+func TestParseSingleExternalSender_TruncatedKey(t *testing.T) {
+	// Two-byte VL prefix claiming 65 bytes (0x4041), none follow.
+	if _, err := extensions.ParseSingleExternalSender([]byte{0x40, 0x41}); err == nil {
+		t.Fatal("expected error for truncated key")
+	}
+}
+
+func TestParseSingleExternalSender_TrailingBytes(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	ecdhKey, err := priv.PublicKey.ECDH()
+	if err != nil {
+		t.Fatalf("ECDH: %v", err)
+	}
+	cred := generateTestCredential(t)
+
+	w := tls.NewWriter()
+	w.WriteVLBytes(ecdhKey.Bytes())
+	w.WriteRaw(cred.Marshal())
+	w.WriteRaw([]byte{0xff, 0xff})
+
+	if _, err := extensions.ParseSingleExternalSender(w.Bytes()); err == nil {
+		t.Fatal("expected error for trailing bytes")
+	}
+}
+
+func TestExternalSenderEqual_DifferentPublicKeys(t *testing.T) {
+	priv1, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	priv2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	cred := generateTestCredential(t)
+	a := extensions.ExternalSender{Credential: cred, PublicKey: &priv1.PublicKey}
+	b := extensions.ExternalSender{Credential: cred, PublicKey: &priv2.PublicKey}
+	if a.Equal(&b) {
+		t.Error("senders with different PublicKey and no SignatureKey compare equal")
+	}
+}
+
+func TestNewExternalSender_TypedNilECDSA(t *testing.T) {
+	cred := generateTestCredential(t)
+	_, err := extensions.NewExternalSender(cred, (*ecdsa.PublicKey)(nil))
+	if err == nil {
+		t.Fatal("expected error for typed nil *ecdsa.PublicKey")
 	}
 }
