@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - `CipherSuite.KEM` returns the suite's KEM as a `crypto/hpke` `hpke.KEM`, or an error wrapping `ErrUnsupportedSuite`. HPKE encryption and decryption now go through that interface, which crypto/hpke also uses for post-quantum KEMs, instead of an `ecdh.Curve` (#134). The wire format and the errors of `EncryptWithLabel` and `DecryptWithLabel` stay the same (#214).
 
+### Other changes
+
+- The interop server no longer runs out of memory in the weekly stress run. It kept every PSK it saw in one cache and gave all of it to every joiner, and the join keeps the PSKs it gets, so each joined group carried a copy of all of them. The test runner also left the states replaced by a branch or an external join alive until the end of the run. Now a joiner gets only the PSKs stored for it, the runner frees the replaced states, and a failed Free no longer hides the error of the step that failed (#225).
+
 ## [v1.8.0] - 2026-12-11
 
 [v1.8.0]: https://github.com/thomas-vilte/mls-go/compare/v1.7.1...v1.8.0
