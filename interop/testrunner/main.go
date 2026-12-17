@@ -612,10 +612,28 @@ type ScriptActorConfig struct {
 	ActorClients map[string]*Client
 
 	stateID       map[string]uint32
+	retired       []retiredState
 	transactionID map[string]uint32
 	signerID      map[string]uint32
 	messageCache  []map[string]string
 	transcript    []RPCTranscriptEntry
+}
+
+// retiredState is a state an actor no longer uses but that its client still holds.
+type retiredState struct {
+	actor   string
+	stateID uint32
+}
+
+// replaceState records newID as the actor's state. If the actor had a different state before, it is
+// kept in config.retired so the end of the test frees it. Use this only where the client keeps the old
+// state alive after returning a new one (CreateBranch, HandleBranch, ExternalJoin). A commit consumes
+// the old state on the client, so freeing it again would fail.
+func (config *ScriptActorConfig) replaceState(actor string, newID uint32) {
+	if oldID, ok := config.stateID[actor]; ok && oldID != newID {
+		config.retired = append(config.retired, retiredState{actor: actor, stateID: oldID})
+	}
+	config.stateID[actor] = newID
 }
 
 func (config *ScriptActorConfig) Log(actor string, rpc string, request, response interface{}) {
@@ -924,7 +942,7 @@ func (config *ScriptActorConfig) RunStep(index int, step ScriptStep) error {
 			}
 			config.Log(params.Joiner, "ExternalJoin", req, resp)
 
-			config.stateID[params.Joiner] = resp.StateId
+			config.replaceState(params.Joiner, resp.StateId)
 
 			commit = resp.Commit
 			epochAuthenticator = resp.EpochAuthenticator
@@ -1650,7 +1668,7 @@ func (config *ScriptActorConfig) RunStep(index int, step ScriptStep) error {
 				ratchetTree = resp.RatchetTree
 			}
 
-			config.stateID[step.Actor] = resp.StateId
+			config.replaceState(step.Actor, resp.StateId)
 		}
 
 		// Apply the Welcome at each other member
@@ -1672,7 +1690,7 @@ func (config *ScriptActorConfig) RunStep(index int, step ScriptStep) error {
 				return fmt.Errorf("member [%s] failed to agree on epoch authenticator", member)
 			}
 
-			config.stateID[member] = resp.StateId
+			config.replaceState(member, resp.StateId)
 		}
 
 	case ActionNewMemberAddProposal:
@@ -1817,6 +1835,7 @@ func (config *ScriptActorConfig) RunStep(index int, step ScriptStep) error {
 
 func (config *ScriptActorConfig) Run(script Script) ScriptResult {
 	config.stateID = map[string]uint32{}
+	config.retired = nil
 	config.transactionID = map[string]uint32{}
 	config.signerID = map[string]uint32{}
 	config.messageCache = make([]map[string]string, len(script))
@@ -1852,15 +1871,23 @@ func (config *ScriptActorConfig) Run(script Script) ScriptResult {
 		}
 	}
 
-	// Release the resources on the clients that were created for this test
+	// Release the resources on the clients that were created for this test,
+	// including the states replaced by a branch or an external join.
+	toFree := config.retired
 	for actor, stateID := range config.stateID {
-		client := config.ActorClients[actor]
+		toFree = append(toFree, retiredState{actor: actor, stateID: stateID})
+	}
+	for _, st := range toFree {
+		client := config.ActorClients[st.actor]
 		req := &pb.FreeRequest{
-			StateId: stateID,
+			StateId: st.stateID,
 		}
 		_, err := client.rpc.Free(ctx(), req)
-		if err != nil {
-			result.Error = err.Error()
+		// A failed Free is reported only if the script itself passed. Otherwise
+		// it would hide the step that actually failed: when a client dies, every
+		// Free fails too.
+		if err != nil && result.FailedStep == nil {
+			result.Error = fmt.Sprintf("freeing state %d of %s: %v", st.stateID, st.actor, err)
 			result.FailedStep = new(int)
 			*result.FailedStep = len(script)
 		}

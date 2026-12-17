@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"fmt"
 	"log"
-	"maps"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -34,13 +33,6 @@ type Server struct {
 
 	// stateID -> *branchParent, captured when the group reaches that state.
 	branchParents sync.Map
-
-	// pskCacheMu protects pskCache from concurrent reads and writes.
-	pskCacheMu sync.RWMutex
-	// pskCache maps PSK IDs (as returned by group.ResumptionPskCacheKey and LoadPsk)
-	// to PSK bytes.  Updated by updatePskCache on every storeGroup call so that
-	// collectResumptionPSKs never needs to scan all groups (O(P) not O(N)).
-	pskCache map[string][]byte
 
 	// transactionID -> *keyPackageTransaction (pending)
 	transactions sync.Map
@@ -108,24 +100,11 @@ type reInitState struct {
 
 // NewServer creates a new gRPC server instance
 func NewServer() *Server {
-	return &Server{pskCache: make(map[string][]byte)}
-}
-
-// updatePskCache merges the PSK cache from g into the server-wide PSK cache.
-// Called on every storeGroup so that collectResumptionPSKs never scans groups.
-func (s *Server) updatePskCache(g *group.Group) {
-	psks := g.CachedPsks() // deep copy, safe to read
-	if len(psks) == 0 {
-		return
-	}
-	s.pskCacheMu.Lock()
-	defer s.pskCacheMu.Unlock()
-	maps.Copy(s.pskCache, psks)
+	return &Server{}
 }
 
 // storeGroup stores g under id and updates the associated caches.
 func (s *Server) storeGroup(id uint32, g *group.Group) {
-	s.updatePskCache(g)
 	s.branchParents.Store(id, captureBranchParent(g))
 	s.groups.Store(id, g)
 }
@@ -311,7 +290,10 @@ func (s *Server) JoinGroup(ctx context.Context, req *proto.JoinGroupRequest) (*p
 		return nil, status.Errorf(codes.InvalidArgument, "parsing welcome: %v", err)
 	}
 
-	// Collect any PSKs buffered by StorePSK calls before the transaction joined.
+	// The joiner gets only the PSKs that StorePSK buffered for this transaction.
+	// JoinFromWelcome keeps every PSK it is given in the new group, so passing
+	// PSKs held by other states made each joined group carry a copy of all of
+	// them, and the interop server ran out of memory in the stress run.
 	var externalPsks map[string][]byte
 	if psksRaw, ok := s.txPsks.LoadAndDelete(req.TransactionId); ok {
 		psksMap := psksRaw.(*sync.Map)
@@ -320,14 +302,6 @@ func (s *Server) JoinGroup(ctx context.Context, req *proto.JoinGroupRequest) (*p
 			externalPsks[k.(string)] = v.([]byte)
 			return true
 		})
-	}
-	for k, v := range s.collectResumptionPSKs() {
-		if externalPsks == nil {
-			externalPsks = make(map[string][]byte)
-		}
-		if _, ok := externalPsks[k]; !ok {
-			externalPsks[k] = v
-		}
 	}
 
 	// Join group. A tree sent apart from the Welcome is validated like the ratchet_tree extension.
@@ -356,16 +330,6 @@ func (s *Server) JoinGroup(ctx context.Context, req *proto.JoinGroupRequest) (*p
 		StateId:            stateID,
 		EpochAuthenticator: g.EpochAuthenticator(),
 	}, nil
-}
-
-func (s *Server) collectResumptionPSKs() map[string][]byte {
-	s.pskCacheMu.RLock()
-	defer s.pskCacheMu.RUnlock()
-	out := make(map[string][]byte, len(s.pskCache))
-	for k, v := range s.pskCache {
-		out[k] = append([]byte(nil), v...)
-	}
-	return out
 }
 
 // GroupInfo returns the GroupInfo for a group
@@ -1321,12 +1285,6 @@ func (s *Server) HandleReInitCommit(_ context.Context, req *proto.HandleCommitRe
 //  3. Generates a fresh KeyPackage for the new group's cipher suite.
 //  4. Stores the reinit state under a new reinit_id.
 func (s *Server) finalizeReInitCommit(g *group.Group) (*proto.HandleReInitCommitResponse, error) {
-	// The group just advanced its epoch (MergeCommit / ProcessReceivedCommit),
-	// so its cachedPsks now contains the resumption PSK for this epoch.
-	// storeGroup is not called in the reinit path, so we must push the PSK
-	// into s.pskCache here so that HandleReInitWelcome can find it.
-	s.updatePskCache(g)
-
 	// Find the ReInit proposal in the committed proposals.
 	var reInitProposal *group.ReInitProposal
 	for _, p := range g.LastCommittedProposals() {
@@ -1482,8 +1440,10 @@ func (s *Server) HandleReInitWelcome(ctx context.Context, req *proto.HandleReIni
 
 	// RFC 9420 §12.4.3.1: the reinit Welcome is checked against the ReInit of the old group's last Commit.
 	reinitContext := &group.ResumptionContext{Epoch: state.OldEpoch, ReInit: state.ReInit, Members: state.OldMembers}
-	psks := s.collectResumptionPSKs()
-	psks[group.ResumptionPskCacheKey(state.OldGroupID, state.OldEpoch)] = bytes.Clone(state.ResumptionSecret.AsSlice())
+	// The reinit Welcome needs only the old group's resumption PSK.
+	psks := map[string][]byte{
+		group.ResumptionPskCacheKey(state.OldGroupID, state.OldEpoch): bytes.Clone(state.ResumptionSecret.AsSlice()),
+	}
 	var resolvedReInit bool
 	newGroup, err := group.JoinFromWelcomeWithOptions(ctx, welcome, state.KeyPackage, state.PrivKeys,
 		psks, group.WithExternalRatchetTree(req.GetRatchetTree()),
@@ -1656,8 +1616,10 @@ func (s *Server) HandleBranch(ctx context.Context, req *proto.HandleBranchReques
 	}
 
 	// Use the context and PSK of the same old group state to validate the branch Welcome (RFC 9420 §12.4.3.1).
-	psks := s.collectResumptionPSKs()
-	psks[group.ResumptionPskCacheKey(parent.groupID, parent.context.Epoch)] = bytes.Clone(parent.psk)
+	// The branch Welcome needs only the parent group's resumption PSK.
+	psks := map[string][]byte{
+		group.ResumptionPskCacheKey(parent.groupID, parent.context.Epoch): bytes.Clone(parent.psk),
+	}
 	var resolvedBranch bool
 	newGroup, err := group.JoinFromWelcomeWithOptions(ctx, welcome, tx.KeyPackage, tx.PrivKeys,
 		psks, group.WithExternalRatchetTree(req.GetRatchetTree()),
