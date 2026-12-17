@@ -54,6 +54,17 @@ else
 fi
 
 cleanup() {
+    local status=$?
+    # On failure, show how each service container ended and its last log lines
+    # before "down" removes them. A server that dies mid-run otherwise only
+    # shows up as "connection refused" in the test runner output.
+    if [ "$status" -ne 0 ]; then
+        echo "Service containers after the failure:"
+        for id in $(docker compose -f "$COMPOSE_FILE" ps -a -q 2>/dev/null); do
+            docker inspect -f '{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} finished={{.State.FinishedAt}} error={{.State.Error}}' "$id" 2>/dev/null || true
+        done
+        docker compose -f "$COMPOSE_FILE" logs --no-color --tail=100 2>/dev/null || true
+    fi
     docker compose -f "$COMPOSE_FILE" down >/dev/null 2>&1 || true
 }
 
