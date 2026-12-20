@@ -824,6 +824,14 @@ func (c *Credential) ValidateWithSignatureKey(sigKey []byte) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
+	return c.ValidateKeyBinding(sigKey)
+}
+
+// ValidateKeyBinding checks, for an X509Credential, that the public key of the end-entity
+// certificate is sigKey, the signature_key that comes with the credential (RFC 9420 §5.3). It does
+// not check the certificate validity period or the chain, so its result does not depend on the
+// time. Other credential types have no key to compare and return nil.
+func (c *Credential) ValidateKeyBinding(sigKey []byte) error {
 	if c.CredentialType != X509Credential {
 		return nil
 	}
@@ -835,7 +843,7 @@ func (c *Credential) ValidateWithSignatureKey(sigKey []byte) error {
 		return fmt.Errorf("parsing end-entity cert: %w", err)
 	}
 
-	// The LeafNode signature_key is stored as a raw EC point (0x04 || X || Y for
+	// The signature_key is stored as a raw EC point (0x04 || X || Y for
 	// ECDSA) or raw Ed25519 public key. Marshal the certificate's public key to
 	// the same format for comparison.
 	var certKeyBytes []byte

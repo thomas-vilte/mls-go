@@ -617,3 +617,42 @@ func BenchmarkSign(b *testing.B) {
 		}
 	}
 }
+
+// TestValidateKeyBinding_IgnoresValidityPeriod checks that ValidateKeyBinding only compares the certificate
+// key with signature_key: an expired certificate for the right key passes it, while ValidateWithSignatureKey,
+// which also checks the validity period, refuses it.
+func TestValidateKeyBinding_IgnoresValidityPeriod(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "expired"},
+		NotBefore:    time.Now().Add(-48 * time.Hour),
+		NotAfter:     time.Now().Add(-24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate: %v", err)
+	}
+	ecdhKey, err := key.ECDH()
+	if err != nil {
+		t.Fatalf("ECDH: %v", err)
+	}
+	cred := credentials.NewX509Credential([][]byte{der})
+	sigKey := ecdhKey.PublicKey().Bytes()
+
+	if err := cred.ValidateKeyBinding(sigKey); err != nil {
+		t.Fatalf("ValidateKeyBinding(expired certificate, matching key): %v", err)
+	}
+	if err := cred.ValidateWithSignatureKey(sigKey); err == nil {
+		t.Fatal("ValidateWithSignatureKey accepted an expired certificate")
+	}
+	if err := cred.ValidateKeyBinding(sigKey[:len(sigKey)-1]); err == nil {
+		t.Fatal("ValidateKeyBinding accepted another key")
+	}
+	if err := credentials.NewBasicCredential([]byte("alice")).ValidateKeyBinding(nil); err != nil {
+		t.Fatalf("ValidateKeyBinding(BasicCredential): %v", err)
+	}
+}

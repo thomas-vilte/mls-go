@@ -371,6 +371,13 @@ func (pf *ProposalFilter) validateSingleProposal(
 				return fmt.Errorf("reinit version %d: %w: %w", proposal.ReInit.Version, ErrUnsupportedProtocolVersion, ErrInvalidProposal)
 			}
 		}
+		// The extensions of the ReInit become those of the new group (RFC 9420 §11.2), so they are checked
+		// against the new group's cipher suite before the old group stops at this commit.
+		if proposal.ReInit != nil {
+			if err := validateGroupContextExtensionPayloads(proposal.ReInit.Extensions, proposal.ReInit.CipherSuite); err != nil {
+				return fmt.Errorf("ReInit: %w: %w", err, ErrInvalidProposal)
+			}
+		}
 
 	case ProposalTypeExternalInit:
 		// RFC §12.1.6: ExternalInit MUST be sent by an external sender (not a tree member)
@@ -382,7 +389,7 @@ func (pf *ProposalFilter) validateSingleProposal(
 		// RFC §12.1.7: verify all existing members support the new required_capabilities
 		if proposal.GroupContextExtensions != nil {
 			// The payloads of the known extensions must parse.
-			if err := validateGroupContextExtensionPayloads(proposal.GroupContextExtensions.Extensions); err != nil {
+			if err := validateGroupContextExtensionPayloads(proposal.GroupContextExtensions.Extensions, pf.cipherSuite); err != nil {
 				return fmt.Errorf("GroupContextExtensions: %w: %w", err, ErrInvalidProposal)
 			}
 			if err := pf.validateGCEMemberCompatibility(proposal.GroupContextExtensions.Extensions, lc.replaced); err != nil {

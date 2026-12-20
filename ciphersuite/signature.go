@@ -215,16 +215,50 @@ func (k *MLSSignaturePublicKey) Verify(data []byte, sig *Signature) error {
 	}
 }
 
+// ValidatePublicKey checks that key is a public key of the signature scheme s, in the encoding MLS uses
+// for signature_key: an uncompressed point on the curve for ECDSA (SEC 1, 0x04 || X || Y), the 32-byte
+// public key for Ed25519 (RFC 8032). A scheme this package cannot verify returns an error.
+//
+// For Ed25519 only the length is checked: the standard library does not expose the decoding of the
+// point. A key of the right length that is not a point fails when a signature is verified with it.
+func (s SignatureScheme) ValidatePublicKey(key []byte) error {
+	switch s {
+	case ECDSA_SECP256R1_SHA256, ECDSA_SECP521R1_SHA512:
+		curve, err := s.ecdsaCurve()
+		if err != nil {
+			return err
+		}
+		if _, err := ecdsa.ParseUncompressedPublicKey(curve, key); err != nil {
+			return fmt.Errorf("invalid %v public key: %w", s, err)
+		}
+		return nil
+	case ED25519:
+		if len(key) != Ed25519KeySize {
+			return fmt.Errorf("invalid Ed25519 public key length: %d", len(key))
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported signature scheme: %v", s)
+	}
+}
+
+// ecdsaCurve returns the curve of an ECDSA signature scheme.
+func (s SignatureScheme) ecdsaCurve() (elliptic.Curve, error) {
+	switch s {
+	case ECDSA_SECP256R1_SHA256:
+		return elliptic.P256(), nil
+	case ECDSA_SECP521R1_SHA512:
+		return elliptic.P521(), nil
+	default:
+		return nil, fmt.Errorf("unsupported ECDSA scheme: %v", s)
+	}
+}
+
 // verifyECDSA verifies an ECDSA signature, supporting both P-256 and P-521.
 func (k *MLSSignaturePublicKey) verifyECDSA(data []byte, sig *Signature) error {
-	var curve elliptic.Curve
-	switch k.SignatureScheme {
-	case ECDSA_SECP256R1_SHA256:
-		curve = elliptic.P256()
-	case ECDSA_SECP521R1_SHA512:
-		curve = elliptic.P521()
-	default:
-		return fmt.Errorf("unsupported ECDSA scheme: %v", k.SignatureScheme)
+	curve, err := k.SignatureScheme.ecdsaCurve()
+	if err != nil {
+		return err
 	}
 
 	pubKey, err := ecdsa.ParseUncompressedPublicKey(curve, k.Value)

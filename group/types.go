@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/internal/tls"
@@ -534,11 +535,28 @@ type ExternalSender struct {
 // format this library knows: external_senders (RFC 9420 §12.1.8.1) and required_capabilities
 // (§11.1). Other extension types are opaque here. A payload that does not parse would let members
 // that parse it strictly disagree with this one about the group.
-func validateGroupContextExtensionPayloads(exts []Extension) error {
+//
+// cs is the cipher suite of the group the extensions belong to. Each external sender's signature_key
+// must be a public key of its signature scheme (see validateExternalSenderKeys). No two extensions may
+// have the same type.
+func validateGroupContextExtensionPayloads(exts []Extension, cs ciphersuite.CipherSuite) error {
+	// RFC 9420 §13.4: a list of extensions MUST NOT have more than one extension of any given type. With two
+	// external_senders lists, a check of the first one would miss the senders of the second.
+	seen := make(map[mlsext.ExtensionType]bool, len(exts))
+	for _, ext := range exts {
+		if seen[ext.Type] {
+			return fmt.Errorf("more than one extension of type 0x%04x", uint16(ext.Type))
+		}
+		seen[ext.Type] = true
+	}
 	for _, ext := range exts {
 		switch ext.Type {
 		case mlsext.ExtensionTypeExternalSenders:
-			if _, err := parseExternalSenders(ext.Data); err != nil {
+			senders, err := parseExternalSenders(ext.Data)
+			if err != nil {
+				return fmt.Errorf("external_senders extension: %w", err)
+			}
+			if err := validateExternalSenderKeys(senders, cs); err != nil {
 				return fmt.Errorf("external_senders extension: %w", err)
 			}
 		case mlsext.ExtensionTypeRequiredCapabilities:
