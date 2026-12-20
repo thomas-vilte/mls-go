@@ -2,6 +2,7 @@ package group
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -743,7 +744,7 @@ func TestPublicProposalChecksGroupAndEpoch(t *testing.T) {
 		{"process public", framing.SenderTypeExternal, g.ProcessPublicMessage},
 		{"verify public", framing.SenderTypeMember, g.VerifyPublicMessage},
 		{"process proposal content", framing.SenderTypeMember, func(pm *framing.PublicMessage) error {
-			return g.processProposalContent(&framing.AuthenticatedContent{Content: pm.Content}, 0)
+			return g.processProposalContent(context.Background(), &framing.AuthenticatedContent{Content: pm.Content}, 0)
 		}},
 	} {
 		t.Run(path.name, func(t *testing.T) {

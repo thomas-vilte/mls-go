@@ -421,12 +421,13 @@ func TestBranchUsesFreshGroupIDAndKeepsParent(t *testing.T) {
 	}
 }
 
-// branchLockProbe records whether the source entry lock is free during validation.
+// branchLockProbe records whether the source entry lock is free when the other member's KeyPackage
+// is validated.
 type branchLockProbe struct {
-	entry    *groupEntry
-	identity []byte
-	calls    int
-	unlocked int
+	entry         *groupEntry
+	identity      []byte
+	calls         int
+	firstUnlocked bool
 }
 
 func (p *branchLockProbe) ValidateCredential(_ context.Context, cred *credentials.Credential) error {
@@ -434,8 +435,11 @@ func (p *branchLockProbe) ValidateCredential(_ context.Context, cred *credential
 		return nil
 	}
 	p.calls++
-	if p.entry.mu.TryLock() {
-		p.unlocked++
+	// The first call checks the KeyPackage while the branch is derived from the source group. The new
+	// group checks the Add again when it commits, after the source entry is unlocked, so later calls
+	// are not checked here.
+	if p.calls == 1 && p.entry.mu.TryLock() {
+		p.firstUnlocked = true
 		p.entry.mu.Unlock()
 	}
 	return nil
@@ -496,8 +500,7 @@ func TestClientBranchHoldsSourceLock(t *testing.T) {
 	if probe.calls == 0 {
 		t.Fatal("validator was not called for the other member's KeyPackage")
 	}
-	if probe.unlocked > 0 {
-		t.Fatalf("credential validation ran without the source entry lock in %d of %d calls",
-			probe.unlocked, probe.calls)
+	if probe.firstUnlocked {
+		t.Fatal("the other member's KeyPackage was validated without the source entry lock")
 	}
 }

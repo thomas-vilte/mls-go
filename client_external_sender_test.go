@@ -8,9 +8,7 @@ import (
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/extensions"
-	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/group"
-	"github.com/thomas-vilte/mls-go/treesync"
 )
 
 // The Client validated the credentials of members but not those of external senders. RFC 9420 §5.3.1
@@ -102,35 +100,6 @@ func TestClientValidatesExternalSenderCredentials(t *testing.T) {
 		}
 		if types := pendingProposalTypes(t, alice, groupID); len(types) != 0 {
 			t.Fatalf("refused proposal was stored: %v", types)
-		}
-	})
-
-	t.Run("inline GroupContextExtensions that does not pass the group checks", func(t *testing.T) {
-		ctx := t.Context()
-		alice, _, groupID := newCommitPolicyTestPair(t, validator)
-		// Two external_senders extensions: the committer's own checks refuse them, so the commit is built
-		// by hand. Only the proposals are reviewed here, before the group authenticates the commit.
-		valid := externalSenderExtension(t, "carol")
-		gce := group.NewGroupContextExtensionsProposal([]group.Extension{
-			{Type: extensions.ExtensionTypeExternalSenders, Data: []byte{0x00}}, valid,
-		})
-		commit := &group.Commit{Proposals: []group.ProposalOrRef{{Proposal: gce}}}
-		ac := &framing.AuthenticatedContent{
-			WireFormat: framing.WireFormatPublicMessage,
-			Content: framing.FramedContent{
-				GroupID: groupID,
-				Sender:  framing.Sender{Type: framing.SenderTypeMember, LeafIndex: 1},
-				Body:    framing.CommitBody{Data: commit.Marshal()},
-			},
-		}
-		entry, g, err := alice.lockGroup(ctx, groupID)
-		if err != nil {
-			t.Fatalf("lockGroup: %v", err)
-		}
-		err = alice.reviewInlineCommitProposals(ctx, g, ac, treesync.LeafIndex(1))
-		entry.mu.Unlock()
-		if !errors.Is(err, group.ErrInvalidProposal) {
-			t.Fatalf("reviewInlineCommitProposals: err = %v, want group.ErrInvalidProposal", err)
 		}
 	})
 

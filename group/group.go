@@ -703,6 +703,13 @@ func (g *Group) AddMember(keyPackage *keypackages.KeyPackage) (*Proposal, error)
 	return proposal, nil
 }
 
+// SetCredentialValidator sets the CredentialValidator of g, the one WithCredentialValidator gives a new
+// group. The validator is not part of the saved state, so apply it to a group returned by
+// UnmarshalGroupState. Passing nil removes the validator.
+func (g *Group) SetCredentialValidator(v CredentialValidator) {
+	g.credentialValidator = v
+}
+
 // validateAdmittedCredential runs the CredentialValidator set with WithCredentialValidator on a
 // credential that this group is about to admit. It returns nil when no validator is set.
 func (g *Group) validateAdmittedCredential(ctx context.Context, cred *credentials.Credential) error {
@@ -1678,8 +1685,19 @@ func (g *Group) ProcessReceivedCommit(
 	senderLeafIdx treesync.LeafIndex,
 	myHpkePrivKeyBytes []byte,
 ) error {
+	return g.ProcessReceivedCommitWithContext(context.Background(), ac, senderLeafIdx, myHpkePrivKeyBytes)
+}
+
+// ProcessReceivedCommitWithContext is ProcessReceivedCommit with a context, which the group passes to its
+// CredentialValidator.
+func (g *Group) ProcessReceivedCommitWithContext(
+	ctx context.Context,
+	ac *framing.AuthenticatedContent,
+	senderLeafIdx treesync.LeafIndex,
+	myHpkePrivKeyBytes []byte,
+) error {
 	return g.atomicCommit(func() error {
-		return g.processReceivedCommit(ac, senderLeafIdx, myHpkePrivKeyBytes)
+		return g.processReceivedCommit(ctx, ac, senderLeafIdx, myHpkePrivKeyBytes)
 	})
 }
 
@@ -1707,6 +1725,7 @@ func (pf *ProposalFilter) validateExternalCommitLeafCapabilities(
 // processReceivedCommit is ProcessReceivedCommit without the rollback. It changes g in place and
 // must only be called through atomicCommit.
 func (g *Group) processReceivedCommit(
+	ctx context.Context,
 	ac *framing.AuthenticatedContent,
 	senderLeafIdx treesync.LeafIndex,
 	myHpkePrivKeyBytes []byte,
@@ -1815,18 +1834,6 @@ func (g *Group) processReceivedCommit(
 		}
 	}
 
-	// The group's credential validator also checks the Add proposals that this commit applies, sent by
-	// value or by reference, and the credential of an external joiner. The commit is refused before any state
-	// is applied, so a refused commit leaves the group unchanged.
-	if err := g.validateAddCredentials(context.Background(), proposals); err != nil {
-		return err
-	}
-	if isExternalCommit && commit.Path != nil && commit.Path.LeafNode != nil {
-		if err := g.validateAdmittedCredential(context.Background(), commit.Path.LeafNode.Credential); err != nil {
-			return err
-		}
-	}
-
 	// RFC §12.2 and §12.4.3.2: validate proposals. For member commits, FilterAndValidateProposals checks
 	// them; a proposal stored from an external sender is marked IsExternal, so the external sender rules
 	// apply to it. An external commit follows the external Commit rules instead: its joiner is not a tree
@@ -1857,9 +1864,15 @@ func (g *Group) processReceivedCommit(
 			return fmt.Errorf("commit contains invalid proposals: %w", err)
 		}
 	}
-	// The validator checks the external senders of a GroupContextExtensions once the filter has checked
-	// its payload, so a malformed one is reported as ErrInvalidProposal.
-	if err := g.validateGCECredentials(context.Background(), proposals); err != nil {
+	// The group's credential validator checks the Add proposals that this commit applies, sent by value or
+	// by reference, and the external senders of a GroupContextExtensions. It runs once the filter has
+	// checked the proposals, so a malformed one is reported as ErrInvalidProposal, and before any state is
+	// applied, so a refused commit leaves the group unchanged. The external joiner is checked below, once
+	// its leaf is validated.
+	if err := g.validateAddCredentials(ctx, proposals); err != nil {
+		return err
+	}
+	if err := g.validateGCECredentials(ctx, proposals); err != nil {
 		return err
 	}
 
@@ -1961,6 +1974,11 @@ func (g *Group) processReceivedCommit(
 		}
 		if err := pf.validateExternalCommitLeafCapabilities(treeAfterProposals, commit.Path.LeafNode, extLeafIdx, proposals); err != nil {
 			return fmt.Errorf("invalid external commit leaf node: %w", err)
+		}
+		// The group's credential validator checks the joiner's credential once its leaf is valid, so a
+		// malformed leaf is reported as ErrInvalidProposal.
+		if err := g.validateAdmittedCredential(ctx, commit.Path.LeafNode.Credential); err != nil {
+			return err
 		}
 		treeAfterProposals = treeAfterProposals.ExpandToPowerOf2()
 		senderLeafIdx = extLeafIdx
@@ -3106,6 +3124,12 @@ func ResumptionPskCacheKey(groupID []byte, epoch uint64) string {
 // This handles proposals and commits sent as public messages, verifying
 // signatures and membership tags before processing the content.
 func (g *Group) ProcessPublicMessage(pm *framing.PublicMessage) error {
+	return g.ProcessPublicMessageWithContext(context.Background(), pm)
+}
+
+// ProcessPublicMessageWithContext is ProcessPublicMessage with a context, which the group passes to its
+// CredentialValidator.
+func (g *Group) ProcessPublicMessageWithContext(ctx context.Context, pm *framing.PublicMessage) error {
 	if pm == nil {
 		return fmt.Errorf("public message is nil")
 	}
@@ -3128,7 +3152,7 @@ func (g *Group) ProcessPublicMessage(pm *framing.PublicMessage) error {
 			GroupContext: g.groupContext.Marshal(),
 		}
 		// Use shared function to process the proposal
-		return g.processProposalContent(ac, sender)
+		return g.processProposalContent(ctx, ac, sender)
 	case framing.ContentTypeCommit:
 		ac := &framing.AuthenticatedContent{
 			WireFormat:   framing.WireFormatPublicMessage,
@@ -3137,7 +3161,7 @@ func (g *Group) ProcessPublicMessage(pm *framing.PublicMessage) error {
 			GroupContext: g.groupContext.Marshal(),
 		}
 		senderLeafIdx := treesync.LeafIndex(pm.Content.Sender.LeafIndex)
-		return g.ProcessReceivedCommit(ac, senderLeafIdx, g.myLeafEncryptionKey)
+		return g.ProcessReceivedCommitWithContext(ctx, ac, senderLeafIdx, g.myLeafEncryptionKey)
 	case framing.ContentTypeApplication:
 		return fmt.Errorf("public application messages are not supported")
 	default:
@@ -3148,6 +3172,12 @@ func (g *Group) ProcessPublicMessage(pm *framing.PublicMessage) error {
 // ProcessPrivateMessage processes a PrivateMessage (proposal or commit) (RFC 9420 §6.3, §12.4).
 // Extracts the sender from the encrypted MLSSenderData, verifies the signature, and processes the content.
 func (g *Group) ProcessPrivateMessage(pm *framing.PrivateMessage) error {
+	return g.ProcessPrivateMessageWithContext(context.Background(), pm)
+}
+
+// ProcessPrivateMessageWithContext is ProcessPrivateMessage with a context, which the group passes to its
+// CredentialValidator.
+func (g *Group) ProcessPrivateMessageWithContext(ctx context.Context, pm *framing.PrivateMessage) error {
 	if pm == nil {
 		return fmt.Errorf("private message is nil")
 	}
@@ -3170,9 +3200,9 @@ func (g *Group) ProcessPrivateMessage(pm *framing.PrivateMessage) error {
 	// process according to content type
 	switch ac.Content.ContentType() {
 	case framing.ContentTypeProposal:
-		return g.processProposalContent(ac, LeafNodeIndex(senderLeafIdx))
+		return g.processProposalContent(ctx, ac, LeafNodeIndex(senderLeafIdx))
 	case framing.ContentTypeCommit:
-		return g.ProcessReceivedCommit(ac, senderLeafIdx, g.myLeafEncryptionKey)
+		return g.ProcessReceivedCommitWithContext(ctx, ac, senderLeafIdx, g.myLeafEncryptionKey)
 	default:
 		return fmt.Errorf("private message with content type %d is not a proposal or commit", ac.Content.ContentType())
 	}
@@ -3257,7 +3287,7 @@ func (g *Group) checkContentGroupAndEpoch(content *framing.FramedContent) error 
 }
 
 // processProposalContent processes the content of a proposal (shared between Public and Private).
-func (g *Group) processProposalContent(ac *framing.AuthenticatedContent, sender LeafNodeIndex) error {
+func (g *Group) processProposalContent(ctx context.Context, ac *framing.AuthenticatedContent, sender LeafNodeIndex) error {
 	// RFC 9420 §12.1: a proposal belongs to the current epoch of this group. The signature of an external
 	// or new_member_proposal sender does not cover the GroupContext, so only this check stops a replay.
 	if err := g.checkContentGroupAndEpoch(&ac.Content); err != nil {
@@ -3307,6 +3337,11 @@ func (g *Group) processProposalContent(ac *framing.AuthenticatedContent, sender 
 			if err := ValidateAddKeyPackage(proposal.Add.KeyPackage, g.cipherSuite); err != nil {
 				return err
 			}
+			// RFC 9420 §5.3.1: the credential of a received Add goes through the group's validator, so an
+			// Add sent by reference is refused before it is stored, as one sent by value is at commit time.
+			if err := g.validateAdmittedCredential(ctx, proposal.Add.KeyPackage.LeafNode.Credential); err != nil {
+				return err
+			}
 		}
 	case ProposalTypePreSharedKey:
 		// A proposal sent on its own is never part of a reinitialization or branching, and an invalid one
@@ -3329,7 +3364,7 @@ func (g *Group) processProposalContent(ac *framing.AuthenticatedContent, sender 
 			if err := validateGroupContextExtensionPayloads(proposal.GroupContextExtensions.Extensions, g.cipherSuite); err != nil {
 				return fmt.Errorf("GroupContextExtensions: %w: %w", err, ErrInvalidProposal)
 			}
-			if err := validateExternalSenderCredentials(context.Background(), g.credentialValidator, proposal.GroupContextExtensions.Extensions); err != nil {
+			if err := validateExternalSenderCredentials(ctx, g.credentialValidator, proposal.GroupContextExtensions.Extensions); err != nil {
 				return err
 			}
 		}
