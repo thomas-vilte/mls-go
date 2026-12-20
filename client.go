@@ -95,7 +95,10 @@ func WithStorage(gs group.GroupStorage, ks group.KeyStore) ClientOption {
 	}
 }
 
-// WithCredentialValidator validates credentials admitted through Client helpers.
+// WithCredentialValidator validates credentials admitted through Client helpers: the members of an
+// invite, a branch or a joined group, the Add proposals a received commit carries by value, and the
+// external senders of an external_senders extension that the Client creates a group with, proposes,
+// receives inline in a commit or finds in a group it joins (RFC 9420 §5.3.1).
 func WithCredentialValidator(v group.CredentialValidator) ClientOption {
 	return func(cfg *clientConfig) {
 		if cfg == nil {
@@ -722,6 +725,11 @@ func (c *Client) CreateGroupWithExtensions(ctx context.Context, groupIDBytes, ke
 		return nil, ErrNoPendingKeyPackage
 	}
 
+	// RFC 9420 §5.3.1: the credentials of the external senders the group starts with are validated.
+	if err := c.validateExternalSenderCredentials(ctx, extensions); err != nil {
+		return nil, err
+	}
+
 	groupID := group.NewGroupID(cloneBytes(groupIDBytes))
 	g, err := group.NewGroup(groupID, c.cs, pe.kp, pe.kpPriv, group.WithExtensions(extensions))
 	if err != nil {
@@ -916,7 +924,7 @@ func (c *Client) joinGroupWithPSKs(ctx context.Context, welcomeBytes []byte, ext
 			if joinMatchErr == nil && (errors.Is(joinErr, group.ErrWelcomeInvalidPSK) ||
 				errors.Is(joinErr, group.ErrRatchetTreeMissing) || errors.Is(joinErr, group.ErrRatchetTreeUnmarshal) ||
 				errors.Is(joinErr, group.ErrTreeHashMismatch) || errors.Is(joinErr, group.ErrExtensionRejected) ||
-				errors.Is(joinErr, group.ErrRequiredExtensionMissing)) {
+				errors.Is(joinErr, group.ErrRequiredExtensionMissing) || errors.Is(joinErr, group.ErrGroupInfoUnmarshal)) {
 				joinMatchErr = joinErr
 			}
 			continue
@@ -1229,6 +1237,16 @@ func (c *Client) ProposeGroupContextExtensions(ctx context.Context, groupID, ext
 			return nil, fmt.Errorf("unmarshaling extensions: %w", err)
 		}
 		extensions = exts
+	}
+
+	// The extensions are checked as the group checks them at commit time, and RFC 9420 §5.3.1 requires the
+	// credentials of an external_senders extension that is added or updated to be validated, so a proposal
+	// the group would refuse is not stored.
+	if err := group.ValidateGroupContextExtensions(extensions, g.CipherSuite()); err != nil {
+		return nil, fmt.Errorf("invalid group context extensions: %w", err)
+	}
+	if err := c.validateExternalSenderCredentials(ctx, extensions); err != nil {
+		return nil, err
 	}
 
 	proposal := group.NewGroupContextExtensionsProposal(extensions)
@@ -2903,6 +2921,8 @@ func (c *Client) validateCredential(ctx context.Context, cred *credentials.Crede
 	}
 }
 
+// validateGroupMembers validates the credentials of a group this client joins: every member and every
+// external sender of the GroupContext (RFC 9420 §5.3.1).
 func (c *Client) validateGroupMembers(ctx context.Context, g *group.Group) error {
 	if g == nil {
 		return nil
@@ -2910,6 +2930,24 @@ func (c *Client) validateGroupMembers(ctx context.Context, g *group.Group) error
 	for _, member := range g.GetMembers() {
 		if err := c.validateCredential(ctx, member.Credential); err != nil {
 			return err
+		}
+	}
+	if gc := g.GroupContext(); gc != nil {
+		return c.validateExternalSenderCredentials(ctx, gc.Extensions)
+	}
+	return nil
+}
+
+// validateExternalSenderCredentials validates the credential of every external sender listed in the
+// external_senders extension of exts, as validateCredential does for a member.
+func (c *Client) validateExternalSenderCredentials(ctx context.Context, exts []group.Extension) error {
+	senders, err := group.FindExternalSenders(exts)
+	if err != nil {
+		return err
+	}
+	for i, sender := range senders {
+		if err := c.validateCredential(ctx, sender.Credential); err != nil {
+			return fmt.Errorf("external sender %d: %w", i, err)
 		}
 	}
 	return nil
@@ -3170,6 +3208,17 @@ func (c *Client) reviewInlineCommitProposals(ctx context.Context, g *group.Group
 			proposal.Add.KeyPackage.LeafNode != nil {
 			if err := c.validateCredential(ctx, proposal.Add.KeyPackage.LeafNode.Credential); err != nil {
 				return fmt.Errorf("inline add proposal: %w", err)
+			}
+		}
+		if proposal.Type == group.ProposalTypeGroupContextExtensions && proposal.GroupContextExtensions != nil {
+			// The extensions are checked as the group's proposal filter checks them before any credential
+			// reaches the validator, so a malformed list is reported as group.ErrInvalidProposal.
+			exts := proposal.GroupContextExtensions.Extensions
+			if err := group.ValidateGroupContextExtensions(exts, g.CipherSuite()); err != nil {
+				return fmt.Errorf("inline group context extensions proposal: %w: %w", err, group.ErrInvalidProposal)
+			}
+			if err := c.validateExternalSenderCredentials(ctx, exts); err != nil {
+				return fmt.Errorf("inline group context extensions proposal: %w", err)
 			}
 		}
 		if err := c.reviewProposal(ctx, g, reviewableProposalFromProposal(g, proposal, senderIdentity)); err != nil {

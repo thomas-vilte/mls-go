@@ -922,7 +922,7 @@ func openWelcome(
 	}
 
 	// The payloads of the known GroupContext extensions must parse.
-	if err := validateGroupContextExtensionPayloads(groupInfo.GroupContext.Extensions); err != nil {
+	if err := validateGroupContextExtensionPayloads(groupInfo.GroupContext.Extensions, groupInfo.GroupContext.CipherSuite); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrGroupInfoUnmarshal, err)
 	}
 
@@ -1012,6 +1012,12 @@ func joinFromWelcome(
 		return nil, err
 	}
 	if err := verifyGroupInfoSignature(groupInfo, ratchetTree); err != nil {
+		return nil, err
+	}
+
+	// RFC 9420 §5.3.1: the joiner validates the credentials of the members and external senders that the
+	// GroupInfo brings, once it is authenticated.
+	if err := validateJoinCredentials(ctx, cfg.validator(), ratchetTree, groupInfo.GroupContext); err != nil {
 		return nil, err
 	}
 
@@ -1124,6 +1130,7 @@ func joinFromWelcome(
 		cachedPsks:  make(map[string][]byte),
 	}
 	group.proposalByRef = make(map[string]*Proposal)
+	group.credentialValidator = cfg.validator()
 	// Store the leaf's private HPKE key to decrypt path secrets in commits.
 	encKeyBytes, err := myPrivateKeys.EncryptionKeyBytes()
 	if err != nil {

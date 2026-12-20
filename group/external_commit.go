@@ -96,7 +96,7 @@ func ExternalCommitWithOptions(
 
 	// The payloads of the known GroupContext extensions must parse, and the joiner must process every
 	// extension type of the GroupContext, as for a Welcome (RFC 9420 §13.4).
-	if err := validateGroupContextExtensionPayloads(groupInfo.GroupContext.Extensions); err != nil {
+	if err := validateGroupContextExtensionPayloads(groupInfo.GroupContext.Extensions, cs); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrGroupInfoUnmarshal, err)
 	}
 	if err := checkJoinerSupportsGroupContextExtensions(groupInfo.GroupContext.Extensions, cfg); err != nil {
@@ -163,6 +163,12 @@ func ExternalCommitWithOptions(
 	}
 
 	if err := verifyGroupInfoSignature(groupInfo, tree); err != nil {
+		return nil, nil, err
+	}
+
+	// RFC 9420 §5.3.1: the joiner validates the credentials of the members and external senders that the
+	// GroupInfo brings, once it is authenticated.
+	if err := validateJoinCredentials(ctx, cfg.validator(), tree, groupInfo.GroupContext); err != nil {
 		return nil, nil, err
 	}
 
@@ -512,6 +518,7 @@ func ExternalCommitWithOptions(
 		myLeafEncryptionKey:   leafPrivKey.Bytes(),
 		pathNodePrivKeys:      pathNodePrivKeys,
 		extensionHandlers:     handlers,
+		credentialValidator:   cfg.validator(),
 	}
 
 	group.secretTree, err = secrettree.NewTree(epochSecrets.EncryptionSecret, treeDiff.NumLeaves, cs)

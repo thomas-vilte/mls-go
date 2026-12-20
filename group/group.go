@@ -542,7 +542,7 @@ func NewGroup(
 	}
 
 	// The payloads of the known GroupContext extensions must parse.
-	if err := validateGroupContextExtensionPayloads(groupExtensions); err != nil {
+	if err := validateGroupContextExtensionPayloads(groupExtensions, cipherSuite); err != nil {
 		return nil, fmt.Errorf("invalid group context extensions: %w", err)
 	}
 
@@ -626,6 +626,10 @@ func NewGroup(
 	// validate every later one.
 	if err := group.extensionHandlers.ValidateAll(context.Background(), group.groupContext); err != nil {
 		return nil, fmt.Errorf("validating custom group context extensions: %w: %w", ErrExtensionRejected, err)
+	}
+	// The credential validator checks the external senders the group starts with (RFC 9420 §5.3.1).
+	if err := validateExternalSenderCredentials(context.Background(), group.credentialValidator, groupExtensions); err != nil {
+		return nil, err
 	}
 
 	// Initialize secret tree
@@ -1003,8 +1007,12 @@ func (g *Group) CommitWithContext(
 	}
 
 	// The committer applies the group's credential validator to every Add it commits, including an
-	// Add that was received by reference. A refused credential fails the commit before any state changes.
+	// Add that was received by reference, and to the external senders of a GroupContextExtensions.
+	// A refused credential fails the commit before any state changes.
 	if err := g.validateAddCredentials(ctx, proposals); err != nil {
+		return nil, err
+	}
+	if err := g.validateGCECredentials(ctx, proposals); err != nil {
 		return nil, err
 	}
 
@@ -1848,6 +1856,11 @@ func (g *Group) processReceivedCommit(
 		if _, err := pf.FilterAndValidateProposals(filteredForValidation, nil); err != nil {
 			return fmt.Errorf("commit contains invalid proposals: %w", err)
 		}
+	}
+	// The validator checks the external senders of a GroupContextExtensions once the filter has checked
+	// its payload, so a malformed one is reported as ErrInvalidProposal.
+	if err := g.validateGCECredentials(context.Background(), proposals); err != nil {
+		return err
 	}
 
 	// RFC §12.4: a Commit MUST include a path unless it covers at least one proposal and every
@@ -3301,6 +3314,25 @@ func (g *Group) processProposalContent(ac *framing.AuthenticatedContent, sender 
 		if err := validateStandalonePSKProposal(proposal.PreSharedKey, g.cipherSuite); err != nil {
 			return err
 		}
+	case ProposalTypeReInit:
+		// The extensions of the new group are checked against its cipher suite as at commit time, so an
+		// invalid ReInit kept in the store does not block later commits.
+		if proposal.ReInit != nil {
+			if err := validateGroupContextExtensionPayloads(proposal.ReInit.Extensions, proposal.ReInit.CipherSuite); err != nil {
+				return fmt.Errorf("ReInit: %w: %w", err, ErrInvalidProposal)
+			}
+		}
+	case ProposalTypeGroupContextExtensions:
+		// The payloads and external sender keys are checked as at commit time, and the external sender
+		// credentials go through the group's validator, so a proposal the group would refuse is not stored.
+		if proposal.GroupContextExtensions != nil {
+			if err := validateGroupContextExtensionPayloads(proposal.GroupContextExtensions.Extensions, g.cipherSuite); err != nil {
+				return fmt.Errorf("GroupContextExtensions: %w: %w", err, ErrInvalidProposal)
+			}
+			if err := validateExternalSenderCredentials(context.Background(), g.credentialValidator, proposal.GroupContextExtensions.Extensions); err != nil {
+				return err
+			}
+		}
 	case ProposalTypeUpdate:
 		// RFC §12.2: Verify that sender is an active member
 		senderLeaf := g.ratchetTree.GetLeaf(treesync.LeafIndex(sender))
@@ -3598,6 +3630,9 @@ func NewGroupFromReInit(
 	if groupExtensions == nil {
 		groupExtensions = []Extension{}
 	}
+	if err := validateGroupContextExtensionPayloads(groupExtensions, cs); err != nil {
+		return nil, fmt.Errorf("invalid reinit extensions: %w", err)
+	}
 
 	groupContext := &GroupContext{
 		Version:                 reInit.Version,
@@ -3650,6 +3685,9 @@ func NewGroupFromReInit(
 	}
 	if err := group.extensionHandlers.ValidateAll(context.Background(), group.groupContext); err != nil {
 		return nil, fmt.Errorf("validating custom group context extensions: %w: %w", ErrExtensionRejected, err)
+	}
+	if err := validateExternalSenderCredentials(context.Background(), group.credentialValidator, groupExtensions); err != nil {
+		return nil, err
 	}
 	group.secretTree, err = secrettree.NewTree(epochSecrets.EncryptionSecret, ratchetTree.NumLeaves, cs)
 	if err != nil {

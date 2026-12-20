@@ -41,10 +41,11 @@ type IdentityEquivalence func(a, b *credentials.Credential) bool
 type JoinOption func(*joinConfig)
 
 type joinConfig struct {
-	resolver          ResumptionContextResolver
-	equivalent        IdentityEquivalence
-	ratchetTree       []byte
-	extensionHandlers []ExtensionHandler
+	resolver            ResumptionContextResolver
+	equivalent          IdentityEquivalence
+	ratchetTree         []byte
+	extensionHandlers   []ExtensionHandler
+	credentialValidator CredentialValidator
 }
 
 // WithExternalRatchetTree gives the joiner the group's ratchet tree when the GroupInfo carries no ratchet_tree
@@ -60,6 +61,23 @@ func WithExternalRatchetTree(tree []byte) JoinOption {
 // Group.SetExtensionHandlers.
 func WithJoinExtensionHandlers(handlers ...ExtensionHandler) JoinOption {
 	return func(c *joinConfig) { c.extensionHandlers = append(c.extensionHandlers, handlers...) }
+}
+
+// WithJoinCredentialValidator sets the credential validator of the joined group, the join counterpart of
+// WithCredentialValidator. Before the join succeeds it checks the credential of every member in the tree
+// and of every external sender in the GroupInfo, as RFC 9420 §5.3.1 requires of a joiner. The joined
+// group keeps it and consults it afterwards as a group created with WithCredentialValidator does. It
+// applies to a Welcome and to an external commit.
+func WithJoinCredentialValidator(v CredentialValidator) JoinOption {
+	return func(c *joinConfig) { c.credentialValidator = v }
+}
+
+// validator returns the validator given with WithJoinCredentialValidator, or nil.
+func (c *joinConfig) validator() CredentialValidator {
+	if c == nil {
+		return nil
+	}
+	return c.credentialValidator
 }
 
 // hasExtensionHandler reports whether a handler for extension type t was given with WithJoinExtensionHandlers.
