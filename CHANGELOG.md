@@ -4,10 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.9.0] - 2026-12-20
+
+[v1.9.0]: https://github.com/thomas-vilte/mls-go/compare/v1.8.0...v1.9.0
+
+Most of this release is about credential validation (RFC 9420 §5.3.1). External senders are now checked when an `external_senders` extension enters a group, and the Client's credential validator also sees the proposals sent by reference, which it used to miss. Both fixes make a member refuse input it used to accept, so a group, proposal, commit or GroupInfo that broke these rules now fails; groups saved by an earlier version are not checked again when they are loaded. There are no breaking API changes. Numbers in parentheses are pull requests.
+
 ### New API
 
 - `CipherSuite.KEM` returns the suite's KEM as a `crypto/hpke` `hpke.KEM`, or an error wrapping `ErrUnsupportedSuite`. HPKE encryption and decryption now go through that interface, which crypto/hpke also uses for post-quantum KEMs, instead of an `ecdh.Curve` (#134). The wire format and the errors of `EncryptWithLabel` and `DecryptWithLabel` stay the same (#214).
-
 - `group.WithJoinCredentialValidator` gives a joiner, by Welcome or by external commit, the credential validator that `WithCredentialValidator` gives a new group. Before the join succeeds it checks the credentials of every member and every external sender in the GroupInfo (RFC 9420 §5.3.1), and the joined group keeps using it (#226).
 - `group.ValidateGroupContextExtensions` checks a list of GroupContext extensions as a group of a given cipher suite does when it admits them. `group.FindExternalSenders` returns the senders of an `external_senders` extension. `SignatureScheme.ValidatePublicKey` checks that a key is a signature key of the scheme, and `Credential.ValidateKeyBinding` checks that an X.509 certificate is for a given key without looking at its validity period (#226).
 - `Group.SetCredentialValidator` sets the credential validator of a group, which is not part of the saved state, for example on a group returned by `UnmarshalGroupState`. `Group.ProcessReceivedCommitWithContext`, `Group.ProcessPublicMessageWithContext` and `Group.ProcessPrivateMessageWithContext` pass a context to the validator, as `CommitWithContext` already did (#228).
