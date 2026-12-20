@@ -54,7 +54,7 @@ func newByReferenceGroup(t *testing.T, aliceOpts ...ClientOption) (alice, bob, c
 }
 
 // byReferenceProposals lists the proposals carol sends on her own, each one bringing in mallory.
-func byReferenceProposals(t *testing.T) []struct {
+func byReferenceProposals() []struct {
 	name    string
 	propose func(t *testing.T, carol *Client, groupID []byte) []byte
 } {
@@ -118,7 +118,7 @@ func TestClientValidatesProposalsByReference(t *testing.T) {
 		{"CacheAlways", CacheAlways},
 	}
 	for _, cache := range strategies {
-		for _, tc := range byReferenceProposals(t) {
+		for _, tc := range byReferenceProposals() {
 			// alice refuses the proposal when it arrives, so the commit that references it is unknown to her.
 			t.Run(cache.name+"/refused when received/"+tc.name, func(t *testing.T) {
 				ctx := t.Context()
@@ -244,7 +244,7 @@ func TestClientFailedMembershipCommitLeavesNoProposal(t *testing.T) {
 			alice, _, carol, groupID := newByReferenceGroup(t,
 				WithCredentialValidator(switchableValidator{refuse: refuse}),
 				WithCacheStrategy(CacheAlways))
-			proposal := byReferenceProposals(t)[0].propose(t, carol, groupID)
+			proposal := byReferenceProposals()[0].propose(t, carol, groupID)
 			if err := alice.ProcessPublicMessage(ctx, groupID, proposal); err != nil {
 				t.Fatalf("alice storing the proposal: %v", err)
 			}
