@@ -96,9 +96,9 @@ func WithStorage(gs group.GroupStorage, ks group.KeyStore) ClientOption {
 }
 
 // WithCredentialValidator validates credentials admitted through Client helpers: the members of an
-// invite, a branch or a joined group, the Add proposals a received commit carries by value, and the
-// external senders of an external_senders extension that the Client creates a group with, proposes,
-// receives inline in a commit or finds in a group it joins (RFC 9420 §5.3.1).
+// invite, a branch or a joined group, the Add proposals a received commit carries by value or by reference
+// and the ones received on their own, and the external senders of an external_senders extension that the
+// Client creates a group with, proposes, receives or finds in a group it joins (RFC 9420 §5.3.1).
 func WithCredentialValidator(v group.CredentialValidator) ClientOption {
 	return func(cfg *clientConfig) {
 		if cfg == nil {
@@ -814,10 +814,12 @@ func (c *Client) InviteMember(ctx context.Context, groupID, memberKeyPackageByte
 		return nil, nil, fmt.Errorf("adding member: %w", err)
 	}
 	commit, welcome, err2 := c.commitPendingProposals(ctx, g, entry)
-	if err2 == nil {
-		c.log(slog.LevelInfo, "member invited", "group", groupHex(groupID), "epoch", g.Epoch().AsUint64(), "identity", credentialIdentityBytes(memberKP.LeafNode.Credential))
+	if err2 != nil {
+		c.discardUnsavedChanges(g, entry)
+		return nil, nil, err2
 	}
-	return commit, welcome, err2
+	c.log(slog.LevelInfo, "member invited", "group", groupHex(groupID), "epoch", g.Epoch().AsUint64(), "identity", credentialIdentityBytes(memberKP.LeafNode.Credential))
+	return commit, welcome, nil
 }
 
 // JoinGroup joins a group from a Welcome message (RFC 9420 §11.2).
@@ -1133,7 +1135,7 @@ func (c *Client) ProcessCommit(ctx context.Context, groupID, commitBytes []byte)
 		c.log(slog.LevelWarn, "processing commit failed: proposal review", "group", groupHex(groupID), "error", err)
 		return err
 	}
-	if err := g.ProcessReceivedCommit(ac, senderLeafIdx, g.MyLeafEncryptionKey()); err != nil {
+	if err := g.ProcessReceivedCommitWithContext(ctx, ac, senderLeafIdx, g.MyLeafEncryptionKey()); err != nil {
 		if errors.Is(err, group.ErrRemovedFromGroup) {
 			return c.removedFromGroup(ctx, groupID, entry, g, oldEpoch)
 		}
@@ -1169,8 +1171,8 @@ func (c *Client) ProcessPublicMessage(ctx context.Context, groupID, messageBytes
 	}
 	if pubMsg.Content.ContentType() == framing.ContentTypeCommit {
 		// A commit's proposals carried by value are reviewed before the commit is applied, as
-		// ProcessCommit does. The message is authenticated first, so the ProposalPolicy and
-		// the CredentialValidator never run on a message that fails verification.
+		// ProcessCommit does. The message is authenticated first, so the ProposalPolicy never runs
+		// on a message that fails verification.
 		if err := g.VerifyPublicMessage(pubMsg); err != nil {
 			c.log(slog.LevelWarn, "processing public message failed: verification", "group", groupHex(groupID), "error", err)
 			return fmt.Errorf("processing public message: %w", err)
@@ -1187,7 +1189,7 @@ func (c *Client) ProcessPublicMessage(ctx context.Context, groupID, messageBytes
 			return err
 		}
 	}
-	if err := g.ProcessPublicMessage(pubMsg); err != nil {
+	if err := g.ProcessPublicMessageWithContext(ctx, pubMsg); err != nil {
 		if errors.Is(err, group.ErrRemovedFromGroup) {
 			return c.removedFromGroup(ctx, groupID, entry, g, oldEpoch)
 		}
@@ -1479,6 +1481,7 @@ func (c *Client) RemoveMember(ctx context.Context, groupID, memberIdentity []byt
 	}
 	commit, err := c.commitCurrentState(ctx, g, entry, "creating remove commit")
 	if err != nil {
+		c.discardUnsavedChanges(g, entry)
 		return nil, err
 	}
 	c.log(slog.LevelInfo, "member removed", "group", groupHex(g.ID().AsSlice()), "epoch", g.Epoch().AsUint64(), "identity", memberIdentity)
@@ -1943,13 +1946,26 @@ func (c *Client) loadGroupEntry(ctx context.Context, groupIDBytes []byte, entry 
 	return g, nil
 }
 
-// configureGroup applies the Client's group settings to g: the padding size, the external resync policy and the
-// application extension handlers. None of them is part of the stored state, so it runs every time the Client
-// creates, joins, branches or loads a group. It fails when the handlers refuse g's GroupContext.
+// configureGroup applies the Client's group settings to g: the padding size, the external resync policy, the
+// credential validator and the application extension handlers. None of them is part of the stored state, so it
+// runs every time the Client creates, joins, branches or loads a group. It fails when the handlers refuse g's
+// GroupContext.
 func (c *Client) configureGroup(ctx context.Context, g *group.Group) error {
 	g.SetPaddingSize(c.paddingSize)
 	g.SetExternalResyncPolicy(c.resyncPolicy)
+	g.SetCredentialValidator(clientCredentialValidator{c: c})
 	return g.SetExtensionHandlers(ctx, c.extensionHandlers...)
+}
+
+// clientCredentialValidator gives the group the Client's credential checks: the validator of
+// WithCredentialValidator and the handlers of WithCredentialHandler. With it the group checks the credentials
+// the Client does not see itself, such as an Add or an external_senders extension received by reference.
+type clientCredentialValidator struct {
+	c *Client
+}
+
+func (v clientCredentialValidator) ValidateCredential(ctx context.Context, cred *credentials.Credential) error {
+	return v.c.validateCredential(ctx, cred)
 }
 
 // lockGroup locks the entry for groupID and loads its group. Every operation that
@@ -2064,10 +2080,20 @@ func (c *Client) isClosed() bool {
 // changes.
 func (c *Client) persistGroup(ctx context.Context, g *group.Group, entry *groupEntry) error {
 	err := c.saveGroupState(ctx, g, entry)
-	if err != nil && c.cacheStrategy == CacheAlways && g.State() != group.StatePendingCommit {
-		entry.group = nil
+	if err != nil {
+		c.discardUnsavedChanges(g, entry)
 	}
 	return err
+}
+
+// discardUnsavedChanges drops the cached group under CacheAlways, so the next operation loads the last saved
+// state. It is called when an operation fails after changing the cached group: a save that failed, or an
+// InviteMember or RemoveMember whose commit failed after its proposal was stored, which a later commit would
+// otherwise apply. A group with a staged commit stays cached (see persistGroup).
+func (c *Client) discardUnsavedChanges(g *group.Group, entry *groupEntry) {
+	if c.cacheStrategy == CacheAlways && g.State() != group.StatePendingCommit {
+		entry.group = nil
+	}
 }
 
 // saveGroupState writes the state of g to the store, and the keys of entry when they differ from the ones it
@@ -2362,7 +2388,7 @@ func memberInfoFromGroup(g *group.Group, member *group.Member) MemberInfo {
 
 func (c *Client) commitCurrentState(ctx context.Context, g *group.Group, entry *groupEntry, errContext string) ([]byte, error) {
 	oldEpoch := g.Epoch().AsUint64()
-	staged, err := g.Commit(c.sigKey, c.sigKey.PublicKey(), nil)
+	staged, err := g.CommitWithContext(ctx, c.sigKey, c.sigKey.PublicKey(), nil, framing.WireFormatPublicMessage)
 	if err != nil {
 		c.log(slog.LevelDebug, "commit failed", "group", groupHex(g.ID().AsSlice()), "epoch", oldEpoch, "context", errContext, "error", err)
 		return nil, fmt.Errorf("%s: %w", errContext, err)
@@ -2541,7 +2567,7 @@ func (c *Client) CommitPendingProposalsStaged(ctx context.Context, groupID []byt
 
 	// Generate the commit — does NOT modify the group's epoch or key material.
 	// Group transitions to StatePendingCommit.
-	staged, err := g.Commit(c.sigKey, c.sigKey.PublicKey(), nil)
+	staged, err := g.CommitWithContext(ctx, c.sigKey, c.sigKey.PublicKey(), nil, framing.WireFormatPublicMessage)
 	if err != nil {
 		return nil, fmt.Errorf("creating staged commit: %w", err)
 	}
@@ -2804,7 +2830,7 @@ func (c *Client) commitPendingProposalsWithOptions(ctx context.Context, g *group
 		}
 	}
 
-	staged, err := g.Commit(c.sigKey, c.sigKey.PublicKey(), nil)
+	staged, err := g.CommitWithContext(ctx, c.sigKey, c.sigKey.PublicKey(), nil, framing.WireFormatPublicMessage)
 	if err != nil {
 		c.log(slog.LevelDebug, "commit pending proposals failed", "group", groupHex(g.ID().AsSlice()), "epoch", oldEpoch, "error", err)
 		return nil, nil, fmt.Errorf("creating commit: %w", err)
@@ -3173,18 +3199,16 @@ func (c *Client) reviewableProposalFromPublicMessage(g *group.Group, pm *framing
 	return reviewableProposalFromProposal(g, proposal, senderIdentity), nil
 }
 
-// reviewInlineCommitProposals applies the ProposalPolicy and the CredentialValidator to the
-// proposals that a received commit carries by value (RFC 9420 §12.4). Proposals sent by reference
-// were reviewed when they were received. The sender is the committer's leaf when the commit comes
-// from a member; an external commit has no such leaf, so the sender stays empty. Nothing is stored
-// here, so a rejected commit does not advance the epoch or change the stored state.
+// reviewInlineCommitProposals applies the ProposalPolicy to the proposals that a received commit
+// carries by value (RFC 9420 §12.4). Proposals sent by reference were reviewed when they were received.
+// The sender is the committer's leaf when the commit comes from a member; an external commit has no
+// such leaf, so the sender stays empty. Nothing is stored here, so a rejected commit does not advance
+// the epoch or change the stored state.
 //
-// Without a ProposalPolicy or a WithCredentialValidator option, no review runs and the commit is
-// processed as before.
+// The credentials of the commit, by value or by reference, are checked by the group with the
+// validator that configureGroup gives it, once the commit is authenticated.
 func (c *Client) reviewInlineCommitProposals(ctx context.Context, g *group.Group, ac *framing.AuthenticatedContent, senderLeafIdx treesync.LeafIndex) error {
-	// NewClient installs defaultCredentialValidator when the caller supplies none.
-	_, usesDefaultValidator := c.validator.(defaultCredentialValidator)
-	if c.proposalPolicies == nil && usesDefaultValidator {
+	if c.proposalPolicies == nil {
 		return nil
 	}
 	body, ok := ac.Content.Body.(framing.CommitBody)
@@ -3203,23 +3227,6 @@ func (c *Client) reviewInlineCommitProposals(ctx context.Context, g *group.Group
 		proposal := por.Proposal
 		if proposal == nil {
 			continue
-		}
-		if proposal.Type == group.ProposalTypeAdd && proposal.Add != nil && proposal.Add.KeyPackage != nil &&
-			proposal.Add.KeyPackage.LeafNode != nil {
-			if err := c.validateCredential(ctx, proposal.Add.KeyPackage.LeafNode.Credential); err != nil {
-				return fmt.Errorf("inline add proposal: %w", err)
-			}
-		}
-		if proposal.Type == group.ProposalTypeGroupContextExtensions && proposal.GroupContextExtensions != nil {
-			// The extensions are checked as the group's proposal filter checks them before any credential
-			// reaches the validator, so a malformed list is reported as group.ErrInvalidProposal.
-			exts := proposal.GroupContextExtensions.Extensions
-			if err := group.ValidateGroupContextExtensions(exts, g.CipherSuite()); err != nil {
-				return fmt.Errorf("inline group context extensions proposal: %w: %w", err, group.ErrInvalidProposal)
-			}
-			if err := c.validateExternalSenderCredentials(ctx, exts); err != nil {
-				return fmt.Errorf("inline group context extensions proposal: %w", err)
-			}
 		}
 		if err := c.reviewProposal(ctx, g, reviewableProposalFromProposal(g, proposal, senderIdentity)); err != nil {
 			return fmt.Errorf("proposal policy rejected inline proposal: %w", err)

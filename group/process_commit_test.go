@@ -2,6 +2,7 @@ package group
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -886,7 +887,7 @@ func TestCommitFailingAfterTheEpochAdvancedRollsBackToAWorkingGroup(t *testing.T
 	epochBefore := bob.Epoch()
 	injected := errors.New("injected failure after the epoch advanced")
 	err = bob.atomicCommit(func() error {
-		if err := bob.processReceivedCommit(staged.AuthenticatedContent(), sender, bob.MyLeafEncryptionKey()); err != nil {
+		if err := bob.processReceivedCommit(context.Background(), staged.AuthenticatedContent(), sender, bob.MyLeafEncryptionKey()); err != nil {
 			return err
 		}
 		if bob.Epoch() == epochBefore {

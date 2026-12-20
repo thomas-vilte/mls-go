@@ -79,13 +79,15 @@ func WithExternalResyncPolicy(p ExternalResyncPolicy) GroupOption {
 // joiner of a commit processed with ProcessReceivedCommit or ProcessPublicMessage. It also checks the
 // credential of every external sender (RFC 9420 §5.3.1): those the group starts with, and those of a
 // GroupContextExtensions proposal when it is received, committed or applied. A rejected credential
-// makes that call return an error that wraps the validator's error, and the group state does not change.
-// An Add that is only received as a proposal is checked when a commit applies it, not when it arrives.
+// makes that call return an error that wraps the validator's error: the proposal is not stored, or the
+// commit is not made or applied. An Add proposal is checked when it is received, before it is stored,
+// and again when a commit applies it.
 //
 // The option applies to the Group that NewGroup or NewGroupFromReInit creates with it. For a group
 // joined with JoinFromWelcomeWithOptions or ExternalCommitWithOptions, use WithJoinCredentialValidator.
-// UnmarshalGroupState takes no GroupOption, so the group it returns has no validator.
-// The Client applies its own validator (mls.WithCredentialValidator) and does not pass this option to group.
+// The validator is not part of the saved state: set it again with SetCredentialValidator on a group
+// returned by UnmarshalGroupState. The Client does this with its own validator (mls.WithCredentialValidator)
+// every time it creates, joins, branches or loads a group.
 func WithCredentialValidator(v CredentialValidator) GroupOption {
 	return func(cfg *groupConfig) {
 		cfg.credentialValidator = v
