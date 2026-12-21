@@ -797,10 +797,12 @@ func sameCredentialIdentity(a, b *credentials.Credential) bool {
 }
 
 // x509Identity returns the issuer and subject of a DER certificate. ok is false when the certificate
-// does not parse or has an empty subject, because an empty subject does not identify anyone.
+// does not parse or has an empty subject, because an empty subject does not identify anyone. An empty
+// subject is still encoded (as an empty SEQUENCE), so it is detected from the parsed names; a certificate
+// that identifies its holder only in subjectAltName (RFC 5280 §4.1.2.6) has one.
 func x509Identity(der []byte) (issuer, subject []byte, ok bool) {
 	cert, err := x509.ParseCertificate(der)
-	if err != nil || len(cert.RawSubject) == 0 {
+	if err != nil || len(cert.Subject.Names) == 0 {
 		return nil, nil, false
 	}
 	return cert.RawIssuer, cert.RawSubject, true

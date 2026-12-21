@@ -148,6 +148,10 @@ var (
 	ErrMissingAuthenticatedContent = errors.New("group: missing authenticated content")
 	// ErrUnknownProposalRef is returned when a proposal reference in a commit is unknown.
 	ErrUnknownProposalRef = errors.New("group: unknown proposal reference in commit")
+	// ErrCredentialNotSuccessor is returned when an Update or an UpdatePath replaces a member's credential
+	// with one that does not identify the same participant, and the group's CredentialValidator does not
+	// implement CredentialUpdateValidator to decide otherwise (RFC 9420 §5.3.1).
+	ErrCredentialNotSuccessor = errors.New("group: new credential does not identify the same participant")
 	// ErrOwnLeafNotFound is returned when the own leaf is not found in the ratchet tree.
 	ErrOwnLeafNotFound = errors.New("group: own leaf not found in ratchet tree")
 	// ErrRemovedFromGroup is returned when a commit removes the local member from the group.

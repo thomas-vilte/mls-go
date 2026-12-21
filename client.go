@@ -97,8 +97,11 @@ func WithStorage(gs group.GroupStorage, ks group.KeyStore) ClientOption {
 
 // WithCredentialValidator validates credentials admitted through Client helpers: the members of an
 // invite, a branch or a joined group, the Add proposals a received commit carries by value or by reference
-// and the ones received on their own, and the external senders of an external_senders extension that the
-// Client creates a group with, proposes, receives or finds in a group it joins (RFC 9420 §5.3.1).
+// and the ones received on their own, the external senders of an external_senders extension that the
+// Client creates a group with, proposes, receives or finds in a group it joins, and a member's new
+// credential in an Update proposal or the UpdatePath of a commit (RFC 9420 §5.3.1). For a new credential,
+// a validator that implements group.CredentialUpdateValidator also decides whether it is a valid successor
+// of the member's current one; without it, only a credential for the same participant is accepted.
 func WithCredentialValidator(v group.CredentialValidator) ClientOption {
 	return func(cfg *clientConfig) {
 		if cfg == nil {
@@ -1953,7 +1956,7 @@ func (c *Client) loadGroupEntry(ctx context.Context, groupIDBytes []byte, entry 
 func (c *Client) configureGroup(ctx context.Context, g *group.Group) error {
 	g.SetPaddingSize(c.paddingSize)
 	g.SetExternalResyncPolicy(c.resyncPolicy)
-	g.SetCredentialValidator(clientCredentialValidator{c: c})
+	g.SetCredentialValidator(c.groupCredentialValidator())
 	return g.SetExtensionHandlers(ctx, c.extensionHandlers...)
 }
 
@@ -1966,6 +1969,29 @@ type clientCredentialValidator struct {
 
 func (v clientCredentialValidator) ValidateCredential(ctx context.Context, cred *credentials.Credential) error {
 	return v.c.validateCredential(ctx, cred)
+}
+
+// clientCredentialUpdateValidator also forwards the successor check of a replaced credential to the
+// validator of WithCredentialValidator, which implements group.CredentialUpdateValidator.
+type clientCredentialUpdateValidator struct {
+	clientCredentialValidator
+	update group.CredentialUpdateValidator
+}
+
+func (v clientCredentialUpdateValidator) ValidateCredentialUpdate(ctx context.Context, oldCred, newCred *credentials.Credential) error {
+	return v.update.ValidateCredentialUpdate(ctx, oldCred, newCred)
+}
+
+// groupCredentialValidator returns the validator configureGroup gives a group. When the validator of
+// WithCredentialValidator implements group.CredentialUpdateValidator, the group uses it to decide whether a
+// member's new credential is a valid successor of its current one; otherwise the group applies its default
+// rule, which accepts only a credential for the same participant.
+func (c *Client) groupCredentialValidator() group.CredentialValidator {
+	base := clientCredentialValidator{c: c}
+	if uv, ok := c.validator.(group.CredentialUpdateValidator); ok {
+		return clientCredentialUpdateValidator{clientCredentialValidator: base, update: uv}
+	}
+	return base
 }
 
 // lockGroup locks the entry for groupID and loads its group. Every operation that

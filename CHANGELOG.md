@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### New API
+
+- `group.CredentialUpdateValidator` can be implemented by a `CredentialValidator` to decide whether a member's new credential, in an Update proposal or the UpdatePath of a commit, is a valid successor of its current one (RFC 9420 §5.3.1). `group.ErrCredentialNotSuccessor` is the error of the default rule used when the validator does not implement it (#231).
+
+### Fixes
+
+- A member's new credential in an Update proposal or in the UpdatePath of a member's commit now goes through the credential validator, as RFC 9420 §5.3.1 requires; it was never checked, so a member could replace its credential with any other. The new credential is validated with `ValidateCredential` and then checked as a successor of the current one: with `ValidateCredentialUpdate` if the validator implements `CredentialUpdateValidator`, or else by requiring a credential for the same participant (the same basic identity, or the same issuer and subject for X.509, so a renewed certificate is accepted). Two X.509 certificates with an empty subject, which identify their holder only in subjectAltName, no longer count as the same participant just because they share an issuer; this also applies to the external commit that resyncs a member. An Update is checked when it is received and when a commit applies it. Groups without a validator check nothing, as before; the Client always has one, and forwards the successor check to the validator of `WithCredentialValidator` when it implements it. The LeafNode of an Update proposal, or of the UpdatePath of a member's commit, with the wrong `leaf_node_source` is refused with `ErrInvalidProposal` before its credential is checked (#231).
+- The member list follows the credential of a leaf that an Update or an UpdatePath replaced. It kept the old credential, so `ListMembers`, the sender of a received message and the identity lookups of the Client showed the member's previous identity. A state saved by an earlier version whose member list already differs from the tree keeps that entry as it is, because the credential in the tree was never checked by a validator (#231).
+
 ## [v1.9.0] - 2026-12-20
 
 [v1.9.0]: https://github.com/thomas-vilte/mls-go/compare/v1.8.0...v1.9.0

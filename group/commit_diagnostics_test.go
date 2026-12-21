@@ -308,7 +308,7 @@ func TestReceivedMemberCommitRejectsCertificateMismatch(t *testing.T) {
 		aliceGroup, bobGroup, bob := newMemberCommitCredentialTestGroups(t)
 		bobLeaf := bobGroup.ownLeafIndex
 		otherKey := newCredentialBindingTestKey(t)
-		bobGroup.members[bobLeaf].Credential = credentials.NewX509Credential([][]byte{newCredentialBindingTestCertificate(t, otherKey)})
+		setOwnLeafCredential(t, bobGroup, credentials.NewX509Credential([][]byte{newCredentialBindingTestCertificate(t, otherKey)}))
 		sc, err := bobGroup.Commit(bob.sigPriv, bob.sigPub, nil)
 		if err != nil {
 			t.Fatalf("Commit(bob) with the certificate of another key: %v", err)
