@@ -1217,6 +1217,20 @@ func TestGCEProposalListRejectsNilProposal(t *testing.T) {
 	}
 }
 
+// setOwnLeafCredential replaces the credential of g's own leaf, and of its member entry, so the next
+// UpdatePath that g generates carries cred. Only tests that build a malformed commit use it.
+func setOwnLeafCredential(t *testing.T, g *Group, cred *credentials.Credential) {
+	t.Helper()
+	leaf := g.ratchetTree.GetLeaf(treesync.LeafIndex(g.ownLeafIndex))
+	if leaf == nil || leaf.LeafData == nil {
+		t.Fatal("own leaf not found")
+	}
+	ld := *leaf.LeafData
+	ld.Credential = cred
+	leaf.LeafData = &ld
+	g.setMemberCredential(g.ownLeafIndex, cred)
+}
+
 // TestMemberCommitCredentialSignatureKeyBinding checks certificate/signature-key binding in the UpdatePath of a member commit.
 func TestMemberCommitCredentialSignatureKeyBinding(t *testing.T) {
 	t.Run("control/matching_path_credential", func(t *testing.T) {
@@ -1233,8 +1247,8 @@ func TestMemberCommitCredentialSignatureKeyBinding(t *testing.T) {
 	t.Run("reject/path_certificate_of_other_key", func(t *testing.T) {
 		aliceGroup, bobGroup, _, bob := newCredentialBindingTestGroups(t)
 		bobLeaf := bobGroup.ownLeafIndex
-		// bob's generator copies the credential of his member entry into the UpdatePath LeafNode.
-		bobGroup.members[bobLeaf].Credential = credentials.NewX509Credential([][]byte{newCredentialBindingTestCertificate(t, newCredentialBindingTestKey(t))})
+		// bob's generator copies the credential of his own leaf into the UpdatePath LeafNode.
+		setOwnLeafCredential(t, bobGroup, credentials.NewX509Credential([][]byte{newCredentialBindingTestCertificate(t, newCredentialBindingTestKey(t))}))
 		sc, err := bobGroup.Commit(bob.sigPriv, bob.sigPub, nil)
 		if err != nil {
 			t.Fatalf("Commit(bob) with the certificate of another key: %v", err)

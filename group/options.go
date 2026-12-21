@@ -83,6 +83,12 @@ func WithExternalResyncPolicy(p ExternalResyncPolicy) GroupOption {
 // commit is not made or applied. An Add proposal is checked when it is received, before it is stored,
 // and again when a commit applies it.
 //
+// When an Update proposal or the UpdatePath of a member's commit changes that member's credential, the
+// group validates the new credential and checks it as a successor of the current one (RFC 9420 §5.3.1):
+// with ValidateCredentialUpdate if the validator implements CredentialUpdateValidator, or else by
+// requiring a credential for the same participant (see CredentialUpdateValidator). An Update is checked
+// when it is received and when a commit applies it.
+//
 // The option applies to the Group that NewGroup or NewGroupFromReInit creates with it. For a group
 // joined with JoinFromWelcomeWithOptions or ExternalCommitWithOptions, use WithJoinCredentialValidator.
 // The validator is not part of the saved state: set it again with SetCredentialValidator on a group

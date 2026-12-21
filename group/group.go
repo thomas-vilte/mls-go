@@ -1022,6 +1022,9 @@ func (g *Group) CommitWithContext(
 	if err := g.validateGCECredentials(ctx, proposals); err != nil {
 		return nil, err
 	}
+	if err := g.validateUpdateCredentials(ctx, proposals, proposalSenders); err != nil {
+		return nil, err
+	}
 
 	// Clone tree, apply proposals provisionally.
 	// Track newly added leaves (Add proposals) to exclude them from
@@ -1386,9 +1389,15 @@ func (g *Group) createUpdatePath(
 		tree.Nodes[nodeIdx].ParentHash = ph
 	}
 
+	// The capabilities and the credential come from the own leaf in the tree, which an earlier Update
+	// may have changed.
 	var caps *treesync.LeafNodeCapabilities
+	ownCredential := g.members[g.ownLeafIndex].Credential
 	if ownLeaf := g.ratchetTree.GetLeaf(senderLeafIdx); ownLeaf != nil && ownLeaf.LeafData != nil {
 		caps = ownLeaf.LeafData.Capabilities
+		if ownLeaf.LeafData.Credential != nil {
+			ownCredential = ownLeaf.LeafData.Credential
+		}
 	}
 	if caps == nil {
 		caps = &treesync.LeafNodeCapabilities{}
@@ -1426,7 +1435,7 @@ func (g *Group) createUpdatePath(
 		EncryptionKey:   leafPrivKey.PublicKey().Bytes(),
 		SignatureKey:    sigPubKeyECDSA,
 		SignatureKeyRaw: sigPubKeyRaw,
-		Credential:      g.members[g.ownLeafIndex].Credential,
+		Credential:      ownCredential,
 		Capabilities:    caps,
 		Lifetime:        nil, // source=commit: Lifetime not included in TBS (RFC §7.2)
 		LeafNodeSource:  3,
@@ -1875,6 +1884,9 @@ func (g *Group) processReceivedCommit(
 	if err := g.validateGCECredentials(ctx, proposals); err != nil {
 		return err
 	}
+	if err := g.validateUpdateCredentials(ctx, proposals, proposalSenders); err != nil {
+		return err
+	}
 
 	// RFC §12.4: a Commit MUST include a path unless it covers at least one proposal and every
 	// proposal is add, psk or reinit. An external Commit always carries a path (checked above).
@@ -2004,6 +2016,11 @@ func (g *Group) processReceivedCommit(
 		if commit.Path.LeafNode == nil {
 			return fmt.Errorf("%w: commit update path has no leaf node", ErrInvalidProposal)
 		}
+		// RFC 9420 §7.2: the LeafNode of an UpdatePath has leaf_node_source commit.
+		if commit.Path.LeafNode.LeafNodeSource != 3 {
+			return fmt.Errorf("%w: update path leaf node has leaf_node_source %d, want 3 (commit)",
+				ErrInvalidProposal, commit.Path.LeafNode.LeafNodeSource)
+		}
 		if err := treesync.ValidateLeafNodeWithContext(
 			commit.Path.LeafNode,
 			g.cipherSuite,
@@ -2039,6 +2056,11 @@ func (g *Group) processReceivedCommit(
 			if commit.Path.LeafNode != nil && bytes.Equal(commit.Path.LeafNode.EncryptionKey, senderLeaf.LeafData.EncryptionKey) {
 				return fmt.Errorf("UpdatePath.LeafNode.EncryptionKey must differ from current leaf key: %w", ErrInvalidProposal)
 			}
+		}
+		// RFC 9420 §5.3.1: a new credential of the committer goes through the group's validator, as a
+		// successor of the one in its current leaf, once the leaf is known to be valid.
+		if err := g.validateReplacedCredential(ctx, g.leafCredential(LeafNodeIndex(senderLeafIdx)), commit.Path.LeafNode.Credential); err != nil {
+			return fmt.Errorf("update path: %w", err)
 		}
 		treeAfterProposals = treeAfterProposals.ExpandToPowerOf2()
 		provTree := buildProvisionalTree(treeAfterProposals, senderLeafIdx, commit.Path, g.cipherSuite)
@@ -2643,9 +2665,11 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 		}
 
 		// Update the sender leaf
+		before := g.leafCredential(LeafNodeIndex(senderLeafIdx))
 		if err := g.ratchetTree.SetLeaf(senderLeafIdx, *leafNodeData); err != nil {
 			return fmt.Errorf("setting sender leaf: %w", err)
 		}
+		g.followLeafCredential(LeafNodeIndex(senderLeafIdx), before, leafNodeData.Credential)
 
 		// RFC §12.4.2 step 6: Blank ALL intermediate nodes on the committer's
 		// direct path before applying the UpdatePath encryption keys.
@@ -3387,6 +3411,16 @@ func (g *Group) processProposalContent(ctx context.Context, ac *framing.Authenti
 			if err := validateUpdateLeafKeys(g.ratchetTree, sender, proposal.Update.LeafNode); err != nil {
 				return err
 			}
+			// RFC 9420 §7.2: the LeafNode of an Update proposal has leaf_node_source update.
+			if proposal.Update.LeafNode.LeafNodeSource != 2 {
+				return fmt.Errorf("update proposal leaf node has leaf_node_source %d, want 2 (update): %w",
+					proposal.Update.LeafNode.LeafNodeSource, ErrInvalidProposal)
+			}
+			// RFC 9420 §5.3.1: a new credential goes through the group's validator, as a successor of the
+			// one in the sender's current leaf, before the proposal is stored.
+			if err := g.validateReplacedCredential(ctx, g.leafCredential(sender), proposal.Update.LeafNode.Credential); err != nil {
+				return fmt.Errorf("update proposal: %w", err)
+			}
 		}
 	}
 
@@ -3486,9 +3520,11 @@ func (g *Group) applyUpdateProposal(update *UpdateProposal, senderIdx LeafNodeIn
 	}
 
 	leafIdx := treesync.LeafIndex(senderIdx)
+	before := g.leafCredential(senderIdx)
 	if err := g.ratchetTree.SetLeaf(leafIdx, *leafData); err != nil {
 		return err
 	}
+	g.followLeafCredential(senderIdx, before, leafData.Credential)
 
 	// Blank the direct path ancestors (skip the leaf node itself at index 0).
 	path := g.ratchetTree.DirectPath(leafIdx)
