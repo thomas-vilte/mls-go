@@ -2,9 +2,9 @@ package extensions_test
 
 import (
 	"bytes"
-	"reflect"
 	"testing"
 
+	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/extensions"
 )
 
@@ -33,14 +33,13 @@ func TestRequiredCapabilitiesRoundTripsExtensionAndProposal(t *testing.T) {
 
 // TestRequiredCapabilitiesStructHasOnlyRFCVectors checks that the struct carries exactly the three vectors of
 // RFC 9420 §11.1. The protocol version and the cipher suite are protocol defaults, not RequiredCapabilities fields.
-func TestRequiredCapabilitiesStructHasOnlyRFCVectors(t *testing.T) {
-	typ := reflect.TypeOf(extensions.RequiredCapabilitiesExtension{})
-	var fields []string
-	for i := 0; i < typ.NumField(); i++ {
-		fields = append(fields, typ.Field(i).Name)
-	}
-	want := []string{"Extensions", "Proposals", "Credentials"}
-	if !reflect.DeepEqual(fields, want) {
-		t.Errorf("RequiredCapabilitiesExtension fields = %v, want %v (RFC 9420 §11.1)", fields, want)
-	}
+//
+// The conversion only compiles while the struct has exactly these fields, in this order and with these types,
+// so a field added to the struct breaks the build of this test.
+func TestRequiredCapabilitiesStructHasOnlyRFCVectors(*testing.T) {
+	_ = struct {
+		Extensions  []extensions.ExtensionType
+		Proposals   []uint16
+		Credentials []credentials.CredentialType
+	}(extensions.RequiredCapabilitiesExtension{})
 }

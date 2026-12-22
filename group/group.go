@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/thomas-vilte/mls-go/credentials"
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/framing"
+	"github.com/thomas-vilte/mls-go/internal/options"
 	"github.com/thomas-vilte/mls-go/internal/tls"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
@@ -53,9 +55,7 @@ func secureZeroBytes(b []byte) {
 	if len(b) == 0 {
 		return
 	}
-	for i := range b {
-		b[i] = 0
-	}
+	clear(b)
 	runtime.KeepAlive(b)
 }
 
@@ -530,11 +530,7 @@ func NewGroup(
 	opts ...GroupOption,
 ) (*Group, error) {
 	cfg := groupConfig{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	options.Apply(&cfg, opts)
 
 	groupExtensions := cloneExtensions(cfg.extensions)
 	if groupExtensions == nil {
@@ -1744,7 +1740,7 @@ func (g *Group) processReceivedCommit(
 		return err
 	}
 
-	commitBody, ok := ac.Content.Body.(framing.CommitBody)
+	commitData, ok := ac.Content.CommitData()
 	if !ok {
 		return ErrNotACommit
 	}
@@ -1756,7 +1752,7 @@ func (g *Group) processReceivedCommit(
 		return err
 	}
 
-	commit, err := UnmarshalCommit(commitBody.Data)
+	commit, err := UnmarshalCommit(commitData)
 	if err != nil {
 		return fmt.Errorf("unmarshaling commit: %w", err)
 	}
@@ -2429,14 +2425,6 @@ func (s *commitSnapshot) discard(g *Group) {
 	}
 }
 
-// cloneBytesForCommit copies b and keeps nil as nil, so the serialized state is unchanged.
-func cloneBytesForCommit(b []byte) []byte {
-	if b == nil {
-		return nil
-	}
-	return append([]byte{}, b...)
-}
-
 // cloneKeysForCommit copies a map of private keys, including the key bytes, because setPathNodePrivKey
 // and deletePathNodePrivKey erase the old bytes in place.
 func cloneKeysForCommit(keys map[treesync.NodeIndex][]byte) map[treesync.NodeIndex][]byte {
@@ -2445,7 +2433,7 @@ func cloneKeysForCommit(keys map[treesync.NodeIndex][]byte) map[treesync.NodeInd
 	}
 	out := make(map[treesync.NodeIndex][]byte, len(keys))
 	for idx, key := range keys {
-		out[idx] = cloneBytesForCommit(key)
+		out[idx] = bytes.Clone(key)
 	}
 	return out
 }
@@ -2477,10 +2465,8 @@ func cloneTreeForCommit(t *treesync.RatchetTree) *treesync.RatchetTree {
 	}
 	c := t.Clone()
 	for i := range c.Nodes {
-		c.Nodes[i].ParentHash = cloneBytesForCommit(c.Nodes[i].ParentHash)
-		if leaves := c.Nodes[i].UnmergedLeaves; leaves != nil {
-			c.Nodes[i].UnmergedLeaves = append([]treesync.LeafIndex{}, leaves...)
-		}
+		c.Nodes[i].ParentHash = bytes.Clone(c.Nodes[i].ParentHash)
+		c.Nodes[i].UnmergedLeaves = slices.Clone(c.Nodes[i].UnmergedLeaves)
 	}
 	return c
 }
@@ -3317,12 +3303,12 @@ func (g *Group) processProposalContent(ctx context.Context, ac *framing.Authenti
 	if err := g.checkContentGroupAndEpoch(&ac.Content); err != nil {
 		return err
 	}
-	body, ok := ac.Content.Body.(framing.ProposalBody)
+	proposalData, ok := ac.Content.ProposalData()
 	if !ok {
 		return fmt.Errorf("invalid proposal body")
 	}
 
-	proposal, err := UnmarshalProposal(body.Data)
+	proposal, err := UnmarshalProposal(proposalData)
 	if err != nil {
 		return fmt.Errorf("unmarshaling proposal: %w", err)
 	}
@@ -3645,11 +3631,7 @@ func NewGroupFromReInit(
 	opts ...GroupOption,
 ) (*Group, error) {
 	cfg := groupConfig{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	options.Apply(&cfg, opts)
 
 	if reInit == nil {
 		return nil, fmt.Errorf("reinit proposal is nil")
@@ -3888,11 +3870,7 @@ func (g *Group) buildSignedGroupInfo(
 	opts ...InfoOption,
 ) (*Info, error) {
 	cfg := defaultGroupInfoConfig()
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	options.Apply(&cfg, opts)
 	if signerPrivKey == nil {
 		return nil, fmt.Errorf("signer private key is nil")
 	}
@@ -4026,11 +4004,11 @@ func (g *Group) VerifyPublicMessage(pm *framing.PublicMessage) error {
 	case framing.SenderTypeNewMemberProposal:
 		// RFC §6.1: The signature key in the LeafNode in the KeyPackage
 		// embedded in an external Add proposal.
-		proposalBody, ok := pm.Content.Body.(framing.ProposalBody)
+		proposalData, ok := pm.Content.ProposalData()
 		if !ok {
 			return fmt.Errorf("new member proposal has no proposal body")
 		}
-		proposal, err := UnmarshalProposal(proposalBody.Data)
+		proposal, err := UnmarshalProposal(proposalData)
 		if err != nil {
 			return fmt.Errorf("unmarshaling new member proposal: %w", err)
 		}
@@ -4064,12 +4042,12 @@ func (g *Group) VerifyPublicMessage(pm *framing.PublicMessage) error {
 		}
 		return nil
 	case framing.SenderTypeNewMemberCommit:
-		commitBody, ok := pm.Content.Body.(framing.CommitBody)
+		commitData, ok := pm.Content.CommitData()
 		if !ok {
 			return fmt.Errorf("new member commit has no commit body")
 		}
 
-		commit, err := UnmarshalCommit(commitBody.Data)
+		commit, err := UnmarshalCommit(commitData)
 		if err != nil {
 			return fmt.Errorf("unmarshaling new member commit: %w", err)
 		}
@@ -4215,23 +4193,22 @@ func treeSyncToKeyPackageCapabilities(caps *treesync.LeafNodeCapabilities) *keyp
 		return nil
 	}
 
-	versions := make([]keypackages.ProtocolVersion, len(caps.ProtocolVersions))
-	for i, v := range caps.ProtocolVersions {
-		versions[i] = keypackages.ProtocolVersion(v)
-	}
-
-	cipherSuites := make([]keypackages.CipherSuite, len(caps.CipherSuites))
-	for i, cs := range caps.CipherSuites {
-		cipherSuites[i] = ciphersuite.CipherSuite(cs)
-	}
-
 	return &keypackages.Capabilities{
-		ProtocolVersions: versions,
-		CipherSuites:     cipherSuites,
+		ProtocolVersions: convertUint16s[keypackages.ProtocolVersion](caps.ProtocolVersions),
+		CipherSuites:     convertUint16s[keypackages.CipherSuite](caps.CipherSuites),
 		Extensions:       append([]uint16(nil), caps.Extensions...),
 		Proposals:        append([]uint16(nil), caps.Proposals...),
 		Credentials:      append([]uint16(nil), caps.Credentials...),
 	}
+}
+
+// convertUint16s returns the values of src converted to To, in a new slice that is never nil.
+func convertUint16s[To, From ~uint16](src []From) []To {
+	dst := make([]To, len(src))
+	for i, v := range src {
+		dst[i] = To(v)
+	}
+	return dst
 }
 
 func treeSyncToKeyPackageLifetime(lifetime *treesync.LeafNodeLifetime) *keypackages.Lifetime {

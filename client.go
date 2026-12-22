@@ -20,15 +20,27 @@ import (
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/group"
+	"github.com/thomas-vilte/mls-go/internal/options"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
 	memorystore "github.com/thomas-vilte/mls-go/storage/memory"
 	"github.com/thomas-vilte/mls-go/treesync"
 )
 
+// clientStore is the store of a Client, always a combinedStore: over the stores given to WithStorage,
+// or over the default in-memory store as both. It forwards closing and deleting leaf keys to the
+// stores that support them.
 type clientStore interface {
 	group.GroupStorage
 	group.KeyStore
+	group.LeafKeyDeleter
+	io.Closer
+}
+
+// newMemoryStore returns the default store of a Client, in memory.
+func newMemoryStore() clientStore {
+	m := memorystore.NewStore()
+	return combinedStore{GroupStorage: m, KeyStore: m}
 }
 
 type combinedStore struct {
@@ -45,13 +57,25 @@ func (s combinedStore) Close() error {
 	}
 	if closer, ok := s.KeyStore.(io.Closer); ok {
 		// Avoid double-closing when both interfaces are backed by the same object.
-		if any(s.GroupStorage) != any(s.KeyStore) {
+		if !sameStore(s.GroupStorage, s.KeyStore) {
 			if err := closer.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
 	}
 	return firstErr
+}
+
+// sameStore reports whether a and b compare equal. Values that cannot be compared, such as a struct
+// with a slice, count as different stores: == panics on them, and the panic is recovered here, as
+// os/exec does to tell whether Stdout and Stderr are the same writer.
+func sameStore(a, b any) (same bool) {
+	defer func() {
+		if recover() != nil {
+			same = false
+		}
+	}()
+	return a == b
 }
 
 // DeleteLeafEncryptionKeys forwards to the KeyStore when it implements group.LeafKeyDeleter.
@@ -85,7 +109,9 @@ type clientConfig struct {
 // ClientOption configures optional Client behavior.
 type ClientOption func(*clientConfig)
 
-// WithStorage overrides the default in-memory group/key storage.
+// WithStorage overrides the default in-memory group/key storage. Client.Close closes each store that
+// implements io.Closer, and a store given as both gs and ks once. To share one store, pass the same
+// pointer: two values of a type that cannot be compared count as different stores.
 func WithStorage(gs group.GroupStorage, ks group.KeyStore) ClientOption {
 	return func(cfg *clientConfig) {
 		if cfg == nil || gs == nil || ks == nil {
@@ -396,32 +422,32 @@ var ErrConfirmationTagMismatch = group.ErrConfirmationTagMismatch
 
 // IsEpochMismatch reports whether err contains an ErrEpochMismatch.
 func IsEpochMismatch(err error) bool {
-	var target *group.ErrEpochMismatch
-	return errors.As(err, &target)
+	_, ok := errors.AsType[*group.ErrEpochMismatch](err)
+	return ok
 }
 
 // IsGroupIDMismatch reports whether err contains an ErrGroupIDMismatch.
 func IsGroupIDMismatch(err error) bool {
-	var target *group.ErrGroupIDMismatch
-	return errors.As(err, &target)
+	_, ok := errors.AsType[*group.ErrGroupIDMismatch](err)
+	return ok
 }
 
 // IsInvalidSignature reports whether err contains an ErrInvalidSignature.
 func IsInvalidSignature(err error) bool {
-	var target *group.ErrInvalidSignature
-	return errors.As(err, &target)
+	_, ok := errors.AsType[*group.ErrInvalidSignature](err)
+	return ok
 }
 
 // IsUnknownMember reports whether err contains an ErrUnknownMember.
 func IsUnknownMember(err error) bool {
-	var target *group.ErrUnknownMember
-	return errors.As(err, &target)
+	_, ok := errors.AsType[*group.ErrUnknownMember](err)
+	return ok
 }
 
 // IsDecryptionFailed reports whether err contains an ErrDecryptionFailed.
 func IsDecryptionFailed(err error) bool {
-	var target *group.ErrDecryptionFailed
-	return errors.As(err, &target)
+	_, ok := errors.AsType[*group.ErrDecryptionFailed](err)
+	return ok
 }
 
 // IsWelcomeNoEncryptedSecrets reports whether err contains an ErrWelcomeNoEncryptedSecrets.
@@ -570,18 +596,14 @@ type pendingEntry struct {
 
 // NewClient creates a new high-level MLS client for a single identity.
 func NewClient(identity []byte, cs ciphersuite.CipherSuite, opts ...ClientOption) (*Client, error) {
-	cfg := clientConfig{storage: memorystore.NewStore()}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := clientConfig{storage: newMemoryStore()}
+	options.Apply(&cfg, opts)
 	// Surface errors deferred by option functions (e.g. invalid X.509 certificate).
 	if cfg.x509CredErr != nil {
 		return nil, cfg.x509CredErr
 	}
 	if cfg.storage == nil {
-		cfg.storage = memorystore.NewStore()
+		cfg.storage = newMemoryStore()
 	}
 	// Use default logger if none provided
 	logger := cfg.logger
@@ -1044,11 +1066,7 @@ func (c *Client) ProposeRemoveMember(ctx context.Context, groupID, memberIdentit
 // Use WithGroupInfoParams to customize the Welcome extensions.
 func (c *Client) CommitPendingProposals(ctx context.Context, groupID []byte, opts ...CommitPendingProposalOption) (commit, welcome []byte, err error) {
 	cfg := defaultCommitPendingConfig()
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	options.Apply(&cfg, opts)
 
 	entry, g, err := c.lockGroup(ctx, groupID)
 	if err != nil {
@@ -1368,11 +1386,7 @@ func WithAAD(aad []byte) SendMessageOption {
 // Use WithAAD for authenticated data, WithPadding for custom padding.
 func (c *Client) SendMessage(ctx context.Context, groupID, plaintext []byte, opts ...SendMessageOption) ([]byte, error) {
 	cfg := &sendMessageConfig{padding: c.paddingSize}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(cfg)
-		}
-	}
+	options.Apply(cfg, opts)
 
 	entry, g, err := c.lockGroup(ctx, groupID)
 	if err != nil {
@@ -1892,12 +1906,10 @@ func (c *Client) Close() error {
 	c.storeClosed = true
 	c.storeMu.Unlock()
 
-	if closer, ok := any(c.store).(io.Closer); ok {
-		if err := closer.Close(); err != nil {
-			return err
-		}
+	if c.store == nil {
+		return nil
 	}
-	return nil
+	return c.store.Close()
 }
 
 // errStateGroupMismatch reports that the store returned the state of another group for the requested
@@ -3037,7 +3049,8 @@ func (c *Client) forgetGroup(ctx context.Context, groupID []byte, entry *groupEn
 	return nil
 }
 
-// deleteStoredGroup deletes the state of gID and, when the store implements group.LeafKeyDeleter, its leaf keys.
+// deleteStoredGroup deletes the state of gID and its leaf keys, which a store given to WithStorage
+// only deletes when its KeyStore implements group.LeafKeyDeleter.
 // Each deletion reports its own error. It is a store write, so it runs under the write gate (see storeMu).
 func (c *Client) deleteStoredGroup(ctx context.Context, gID *group.ID) []error {
 	c.storeMu.RLock()
@@ -3049,10 +3062,8 @@ func (c *Client) deleteStoredGroup(ctx context.Context, gID *group.ID) []error {
 	if err := c.store.DeleteGroupState(ctx, gID); err != nil {
 		errs = append(errs, fmt.Errorf("deleting group state: %w", err))
 	}
-	if d, ok := c.store.(group.LeafKeyDeleter); ok {
-		if err := d.DeleteLeafEncryptionKeys(ctx, gID); err != nil {
-			errs = append(errs, fmt.Errorf("deleting leaf encryption keys: %w", err))
-		}
+	if err := c.store.DeleteLeafEncryptionKeys(ctx, gID); err != nil {
+		errs = append(errs, fmt.Errorf("deleting leaf encryption keys: %w", err))
 	}
 	return errs
 }
@@ -3210,11 +3221,11 @@ func (c *Client) reviewableProposalFromPublicMessage(g *group.Group, pm *framing
 	if pm == nil {
 		return ReviewableProposal{}, fmt.Errorf("public message is nil")
 	}
-	body, ok := pm.Content.Body.(framing.ProposalBody)
+	proposalData, ok := pm.Content.ProposalData()
 	if !ok {
 		return ReviewableProposal{}, fmt.Errorf("public message is not a proposal")
 	}
-	proposal, err := group.UnmarshalProposal(body.Data)
+	proposal, err := group.UnmarshalProposal(proposalData)
 	if err != nil {
 		return ReviewableProposal{}, fmt.Errorf("unmarshaling proposal for policy review: %w", err)
 	}
@@ -3237,11 +3248,11 @@ func (c *Client) reviewInlineCommitProposals(ctx context.Context, g *group.Group
 	if c.proposalPolicies == nil {
 		return nil
 	}
-	body, ok := ac.Content.Body.(framing.CommitBody)
+	commitData, ok := ac.Content.CommitData()
 	if !ok {
 		return nil // ProcessReceivedCommit reports ErrNotACommit.
 	}
-	commit, err := group.UnmarshalCommit(body.Data)
+	commit, err := group.UnmarshalCommit(commitData)
 	if err != nil {
 		return fmt.Errorf("unmarshaling commit: %w", err)
 	}

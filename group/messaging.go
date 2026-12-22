@@ -5,6 +5,7 @@ import (
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/framing"
+	"github.com/thomas-vilte/mls-go/internal/options"
 	"github.com/thomas-vilte/mls-go/secrettree"
 	"github.com/thomas-vilte/mls-go/treesync"
 )
@@ -34,11 +35,7 @@ func (g *Group) SendMessage(
 	opts ...MessageOption,
 ) (*framing.PrivateMessage, error) {
 	cfg := &messageConfig{aad: []byte{}}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(cfg)
-		}
-	}
+	options.Apply(cfg, opts)
 	return g.sendApplicationMessage(data, cfg.aad, sigPrivKey)
 }
 

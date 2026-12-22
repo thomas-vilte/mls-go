@@ -72,11 +72,11 @@ func TestJoinGroupDoesNotCarryOtherGroupsPSKs(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			gVal, ok := s.groups.Load(dave.StateId)
+			daveGroup, ok := s.groups.Load(dave.StateId)
 			if !ok {
 				t.Fatal("dave's state not found")
 			}
-			psks := gVal.(*group.Group).CachedPsks()
+			psks := daveGroup.CachedPsks()
 			if _, ok := psks[string(pskID)]; ok {
 				t.Error("dave's group holds group A's external PSK")
 			}

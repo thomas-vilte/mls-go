@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"reflect"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
@@ -299,10 +298,8 @@ func TestClientAppliesExternalResyncPolicyWhenLoadingGroups(t *testing.T) {
 				}
 				defer entry.mu.Unlock()
 
-				// Inspect the group configuration without adding a public accessor for the policy.
-				field := reflect.ValueOf(g).Elem().FieldByName("externalResyncPolicy")
-				if !field.IsValid() || field.IsNil() {
-					t.Fatal("loaded group has no external resync policy")
+				if err := resyncAsAlice(t, g, c.sigKey); !errors.Is(err, refused) {
+					t.Fatalf("external resync on the loaded group: err = %v, want the policy's refusal", err)
 				}
 				if got := g.PaddingSize(); got != padding {
 					t.Errorf("PaddingSize = %d, want %d", got, padding)
@@ -315,4 +312,25 @@ func TestClientAppliesExternalResyncPolicyWhenLoadingGroups(t *testing.T) {
 			checkAndClearPolicy()
 		})
 	}
+}
+
+// resyncAsAlice has g process an external commit in which a new leaf for alice replaces her leaf 0, and
+// returns the error. The policy of g is the only thing that refuses it.
+func resyncAsAlice(t *testing.T, g *group.Group, sigKey *ciphersuite.SignaturePrivateKey) error {
+	t.Helper()
+	info, err := g.GetGroupInfo(sigKey)
+	if err != nil {
+		t.Fatalf("GetGroupInfo: %v", err)
+	}
+	joinerKey, err := ciphersuite.GenerateSignaturePrivateKeyForCS(g.CipherSuite())
+	if err != nil {
+		t.Fatalf("GenerateSignaturePrivateKeyForCS: %v", err)
+	}
+	prior := group.LeafNodeIndex(0)
+	_, staged, err := group.ExternalCommit(info, g.CipherSuite(), joinerKey, joinerKey.PublicKey(), &prior,
+		credentials.NewBasicCredential([]byte("alice")))
+	if err != nil {
+		t.Fatalf("ExternalCommit: %v", err)
+	}
+	return g.ProcessReceivedCommit(staged.AuthenticatedContent(), 0, g.MyLeafEncryptionKey())
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
+	"github.com/thomas-vilte/mls-go/internal/options"
 	"github.com/thomas-vilte/mls-go/internal/tls"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
@@ -487,14 +488,6 @@ func defaultCreateWelcomeConfig(signerPrivKey *ciphersuite.SignaturePrivateKey) 
 	return createWelcomeConfig{signerPrivKey: signerPrivKey}
 }
 
-func applyCreateWelcomeOptions(cfg *createWelcomeConfig, opts ...CreateWelcomeOption) {
-	for _, opt := range opts {
-		if opt != nil {
-			opt(cfg)
-		}
-	}
-}
-
 // CreateWelcomeWithOpts creates a Welcome message using functional options.
 func (g *Group) CreateWelcomeWithOpts(
 	newMemberKeyPackages []*keypackages.KeyPackage,
@@ -502,7 +495,7 @@ func (g *Group) CreateWelcomeWithOpts(
 	opts ...CreateWelcomeOption,
 ) (*Welcome, error) {
 	cfg := defaultCreateWelcomeConfig(signerPrivKey)
-	applyCreateWelcomeOptions(&cfg, opts...)
+	options.Apply(&cfg, opts)
 
 	return g.createWelcome(
 		newMemberKeyPackages,
@@ -713,11 +706,7 @@ func JoinFromWelcomeWithOptions(
 	opts ...JoinOption,
 ) (*Group, error) {
 	cfg := &joinConfig{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(cfg)
-		}
-	}
+	options.Apply(cfg, opts)
 	return joinFromWelcome(ctx, welcome, myKeyPackage, myPrivateKeys, externalPsks, cfg)
 }
 

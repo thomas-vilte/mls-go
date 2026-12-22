@@ -94,35 +94,11 @@ func (l *LeafNodeData) MarshalTBS() []byte {
 
 // Marshal serializes LeafNodeCapabilities to TLS format.
 func (c *LeafNodeCapabilities) Marshal(buf *tls.Writer) {
-	verBuf := tls.NewWriter()
-	for _, v := range c.ProtocolVersions {
-		verBuf.WriteUint16(v)
-	}
-	buf.WriteVLBytes(verBuf.Bytes())
-
-	csBuf := tls.NewWriter()
-	for _, cs := range c.CipherSuites {
-		csBuf.WriteUint16(cs)
-	}
-	buf.WriteVLBytes(csBuf.Bytes())
-
-	extBuf := tls.NewWriter()
-	for _, e := range c.Extensions {
-		extBuf.WriteUint16(e)
-	}
-	buf.WriteVLBytes(extBuf.Bytes())
-
-	propBuf := tls.NewWriter()
-	for _, p := range c.Proposals {
-		propBuf.WriteUint16(p)
-	}
-	buf.WriteVLBytes(propBuf.Bytes())
-
-	credBuf := tls.NewWriter()
-	for _, c := range c.Credentials {
-		credBuf.WriteUint16(c)
-	}
-	buf.WriteVLBytes(credBuf.Bytes())
+	tls.WriteUint16Vector(buf, c.ProtocolVersions)
+	tls.WriteUint16Vector(buf, c.CipherSuites)
+	tls.WriteUint16Vector(buf, c.Extensions)
+	tls.WriteUint16Vector(buf, c.Proposals)
+	tls.WriteUint16Vector(buf, c.Credentials)
 }
 
 // UnmarshalLeafNodeData deserializes a LeafNodeData from TLS format (RFC 9420 §7.2).
@@ -241,77 +217,22 @@ func UnmarshalLeafNodeDataFromReader(r *tls.Reader) (*LeafNodeData, error) {
 // Note: In test vectors, capabilities are NOT VL-prefixed as a whole.
 func UnmarshalCapabilities(r *tls.Reader) (*LeafNodeCapabilities, error) {
 	c := &LeafNodeCapabilities{}
-
-	// ProtocolVersions<V>
-	versData, err := r.ReadVLBytes()
-	if err != nil {
+	var err error
+	if c.ProtocolVersions, err = tls.ReadUint16Vector[uint16](r, "", ""); err != nil {
 		return nil, err
 	}
-	versReader := tls.NewReader(versData)
-	for versReader.Remaining() > 0 {
-		v, err := versReader.ReadUint16()
-		if err != nil {
-			return nil, err
-		}
-		c.ProtocolVersions = append(c.ProtocolVersions, v)
-	}
-
-	// CipherSuites<V>
-	csData, err := r.ReadVLBytes()
-	if err != nil {
+	if c.CipherSuites, err = tls.ReadUint16Vector[uint16](r, "", ""); err != nil {
 		return nil, err
 	}
-	csReader := tls.NewReader(csData)
-	for csReader.Remaining() > 0 {
-		cs, err := csReader.ReadUint16()
-		if err != nil {
-			return nil, err
-		}
-		c.CipherSuites = append(c.CipherSuites, cs)
-	}
-
-	// Extensions<V>
-	extsData, err := r.ReadVLBytes()
-	if err != nil {
+	if c.Extensions, err = tls.ReadUint16Vector[uint16](r, "", ""); err != nil {
 		return nil, err
 	}
-	extsReader := tls.NewReader(extsData)
-	for extsReader.Remaining() > 0 {
-		e, err := extsReader.ReadUint16()
-		if err != nil {
-			return nil, err
-		}
-		c.Extensions = append(c.Extensions, e)
-	}
-
-	// Proposals<V>
-	propsData, err := r.ReadVLBytes()
-	if err != nil {
+	if c.Proposals, err = tls.ReadUint16Vector[uint16](r, "", ""); err != nil {
 		return nil, err
 	}
-	propsReader := tls.NewReader(propsData)
-	for propsReader.Remaining() > 0 {
-		p, err := propsReader.ReadUint16()
-		if err != nil {
-			return nil, err
-		}
-		c.Proposals = append(c.Proposals, p)
-	}
-
-	// Credentials<V>
-	credsData, err := r.ReadVLBytes()
-	if err != nil {
+	if c.Credentials, err = tls.ReadUint16Vector[uint16](r, "", ""); err != nil {
 		return nil, err
 	}
-	credsReader := tls.NewReader(credsData)
-	for credsReader.Remaining() > 0 {
-		cr, err := credsReader.ReadUint16()
-		if err != nil {
-			return nil, err
-		}
-		c.Credentials = append(c.Credentials, cr)
-	}
-
 	return c, nil
 }
 

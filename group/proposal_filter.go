@@ -979,14 +979,7 @@ func validateCapabilitiesCompatible(
 		return fmt.Errorf("leaf does not support MLS 1.0: %w", ErrInvalidProposal)
 	}
 
-	supportCS := false
-	for _, cs := range leafCaps.CipherSuites {
-		if ciphersuite.CipherSuite(cs) == groupCS {
-			supportCS = true
-			break
-		}
-	}
-	if !supportCS {
+	if !slices.Contains(leafCaps.CipherSuites, uint16(groupCS)) {
 		return fmt.Errorf("leaf does not support group cipher suite %d: %w", groupCS, ErrInvalidProposal)
 	}
 
@@ -1057,14 +1050,7 @@ func validateCredentialTypeSupportedInTree(tree *treesync.RatchetTree, credType 
 		if node.LeafData == nil || node.LeafData.Capabilities == nil {
 			continue
 		}
-		found := false
-		for _, c := range node.LeafData.Capabilities.Credentials {
-			if credentials.CredentialType(c) == credType {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(node.LeafData.Capabilities.Credentials, uint16(credType)) {
 			return fmt.Errorf("credential type %d not supported by member at leaf %d: %w",
 				credType, treesync.LeafIndex(i/2), ErrInvalidProposal)
 		}
@@ -1137,19 +1123,9 @@ func toTreeSyncCapabilities(caps *keypackages.Capabilities) *treesync.LeafNodeCa
 		return nil
 	}
 
-	versions := make([]uint16, len(caps.ProtocolVersions))
-	for i, v := range caps.ProtocolVersions {
-		versions[i] = uint16(v)
-	}
-
-	cipherSuites := make([]uint16, len(caps.CipherSuites))
-	for i, cs := range caps.CipherSuites {
-		cipherSuites[i] = uint16(cs)
-	}
-
 	return &treesync.LeafNodeCapabilities{
-		ProtocolVersions: versions,
-		CipherSuites:     cipherSuites,
+		ProtocolVersions: convertUint16s[uint16](caps.ProtocolVersions),
+		CipherSuites:     convertUint16s[uint16](caps.CipherSuites),
 		Extensions:       append([]uint16(nil), caps.Extensions...),
 		Proposals:        append([]uint16(nil), caps.Proposals...),
 		Credentials:      append([]uint16(nil), caps.Credentials...),

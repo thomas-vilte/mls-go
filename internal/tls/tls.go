@@ -62,6 +62,45 @@ func (w *Writer) WriteVLBytes(data []byte) {
 	w.buf = append(w.buf, data...)
 }
 
+// WriteUint16Vector writes values as a variable-length vector of uint16 entries, such as the lists of
+// versions, cipher suites and types in Capabilities (RFC 9420 §7.2).
+func WriteUint16Vector[T ~uint16](w *Writer, values []T) {
+	body := NewWriter()
+	for _, v := range values {
+		body.WriteUint16(uint16(v))
+	}
+	w.WriteVLBytes(body.Bytes())
+}
+
+// ReadUint16Vector reads a variable-length vector of uint16 entries, as WriteUint16Vector writes it.
+// An empty vector reads as nil, and a trailing partial entry is an error. vector and element name the
+// vector and its entries in the errors, as in "reading cipher_suite: ..."; an empty name returns that
+// error as it is.
+func ReadUint16Vector[T ~uint16](r *Reader, vector, element string) ([]T, error) {
+	data, err := r.ReadVLBytes()
+	if err != nil {
+		return nil, readError(vector, err)
+	}
+	body := NewReader(data)
+	var values []T
+	for body.Remaining() > 0 {
+		v, err := body.ReadUint16()
+		if err != nil {
+			return nil, readError(element, err)
+		}
+		values = append(values, T(v))
+	}
+	return values, nil
+}
+
+// readError wraps err with the name of what was being read, unless name is empty.
+func readError(name string, err error) error {
+	if name == "" {
+		return err
+	}
+	return fmt.Errorf("reading %s: %w", name, err)
+}
+
 // WriteRaw writes raw bytes without encoding.
 func (w *Writer) WriteRaw(data []byte) {
 	w.buf = append(w.buf, data...)

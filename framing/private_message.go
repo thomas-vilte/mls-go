@@ -247,10 +247,7 @@ func Encrypt(p EncryptParams) (*PrivateMessage, error) {
 
 	// Extract ciphertext_sample = ciphertext[0..Nh-1] (RFC §6.3.2)
 	nh := p.CipherSuite.HashLength()
-	sample := ciphertext
-	if len(sample) > nh {
-		sample = sample[:nh]
-	}
+	sample := ciphertext[:min(len(ciphertext), nh)]
 
 	// Derive sender_data key/nonce using KdfExpandLabel with ciphertext_sample (RFC §6.3.2)
 	sdKey, err := p.SenderDataSecret.KdfExpandLabel("key", sample, p.CipherSuite.AEADKeyLength())
@@ -320,10 +317,7 @@ func Decrypt(pm *PrivateMessage, p DecryptParams) (*AuthenticatedContent, error)
 	// Extract ciphertext_sample = ciphertext[0..Nh-1] (RFC §6.3.2)
 	// Needed to derive sender_data key/nonce BEFORE decrypting sender_data
 	nh := p.CipherSuite.HashLength()
-	sample := pm.Ciphertext
-	if len(sample) > nh {
-		sample = sample[:nh]
-	}
+	sample := pm.Ciphertext[:min(len(pm.Ciphertext), nh)]
 
 	// Derive sender_data key/nonce with KdfExpandLabel (RFC §6.3.2)
 	sdKey, err := p.SenderDataSecret.KdfExpandLabel("key", sample, p.CipherSuite.AEADKeyLength())

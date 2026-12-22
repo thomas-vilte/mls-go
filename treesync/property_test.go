@@ -1,7 +1,7 @@
 package treesync
 
 import (
-	"reflect"
+	"bytes"
 	"testing"
 	"testing/quick"
 )
@@ -16,7 +16,7 @@ func TestProperty_TreeHash_Deterministic(t *testing.T) {
 		hash1 := tree.TreeHash()
 		hash2 := tree.TreeHash()
 
-		return reflect.DeepEqual(hash1, hash2)
+		return (hash1 == nil) == (hash2 == nil) && bytes.Equal(hash1, hash2)
 	}
 
 	if err := quick.Check(property, &quick.Config{MaxCount: 100}); err != nil {

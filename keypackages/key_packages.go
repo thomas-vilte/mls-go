@@ -15,6 +15,7 @@ import (
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
+	"github.com/thomas-vilte/mls-go/internal/options"
 	"github.com/thomas-vilte/mls-go/internal/tls"
 	"github.com/thomas-vilte/mls-go/treesync"
 )
@@ -207,11 +208,7 @@ func Generate(
 		lifetime: DefaultLifetime(),
 	}
 
-	for _, opt := range opts {
-		if opt != nil {
-			opt(cfg)
-		}
-	}
+	options.Apply(cfg, opts)
 
 	// Generate two separate HPKE key pairs per RFC §10.1:
 	// init_key is used once for Welcome decryption; encryption_key is for TreeKEM.
@@ -459,40 +456,11 @@ func (ln *LeafNode) marshalTBS() []byte {
 
 // Marshal serializes Capabilities to TLS format.
 func (c *Capabilities) Marshal(buf *tls.Writer) {
-	// ProtocolVersions<V>
-	verBuf := tls.NewWriter()
-	for _, v := range c.ProtocolVersions {
-		verBuf.WriteUint16(uint16(v))
-	}
-	buf.WriteVLBytes(verBuf.Bytes())
-
-	// CipherSuites<V>
-	csBuf := tls.NewWriter()
-	for _, cs := range c.CipherSuites {
-		csBuf.WriteUint16(uint16(cs))
-	}
-	buf.WriteVLBytes(csBuf.Bytes())
-
-	// Extensions<V>
-	extBuf := tls.NewWriter()
-	for _, e := range c.Extensions {
-		extBuf.WriteUint16(e)
-	}
-	buf.WriteVLBytes(extBuf.Bytes())
-
-	// Proposals<V>
-	propBuf := tls.NewWriter()
-	for _, p := range c.Proposals {
-		propBuf.WriteUint16(p)
-	}
-	buf.WriteVLBytes(propBuf.Bytes())
-
-	// Credentials<V>
-	credBuf := tls.NewWriter()
-	for _, c := range c.Credentials {
-		credBuf.WriteUint16(c)
-	}
-	buf.WriteVLBytes(credBuf.Bytes())
+	tls.WriteUint16Vector(buf, c.ProtocolVersions)
+	tls.WriteUint16Vector(buf, c.CipherSuites)
+	tls.WriteUint16Vector(buf, c.Extensions)
+	tls.WriteUint16Vector(buf, c.Proposals)
+	tls.WriteUint16Vector(buf, c.Credentials)
 }
 
 // Hash computes the KeyPackageRef that Welcome messages use to identify the KeyPackage (RFC 9420 §5.2):
@@ -752,78 +720,22 @@ func unmarshalLeafNodeFromReader(buf *tls.Reader) (*LeafNode, error) {
 // UnmarshalCapabilities parses LeafNodeCapabilities from TLS format.
 func UnmarshalCapabilities(buf *tls.Reader) (*Capabilities, error) {
 	caps := &Capabilities{}
-
-	// protocol_versions<V>
-	verBytes, verReadErr := buf.ReadVLBytes()
-	if verReadErr != nil {
-		return nil, verReadErr
+	var err error
+	if caps.ProtocolVersions, err = tls.ReadUint16Vector[ProtocolVersion](buf, "", "protocol_version"); err != nil {
+		return nil, err
 	}
-	verReader := tls.NewReader(verBytes)
-	for verReader.Remaining() > 0 {
-		v, verErr := verReader.ReadUint16()
-		if verErr != nil {
-			return nil, fmt.Errorf("reading protocol_version: %w", verErr)
-		}
-		caps.ProtocolVersions = append(caps.ProtocolVersions, ProtocolVersion(v))
+	if caps.CipherSuites, err = tls.ReadUint16Vector[CipherSuite](buf, "", "cipher_suite"); err != nil {
+		return nil, err
 	}
-
-	// cipher_suites<V>
-	csBytes, csReadErr := buf.ReadVLBytes()
-	if csReadErr != nil {
-		return nil, csReadErr
+	if caps.Extensions, err = tls.ReadUint16Vector[uint16](buf, "", "extension_type"); err != nil {
+		return nil, err
 	}
-	csReader := tls.NewReader(csBytes)
-	for csReader.Remaining() > 0 {
-		cs, csErr := csReader.ReadUint16()
-		if csErr != nil {
-			return nil, fmt.Errorf("reading cipher_suite: %w", csErr)
-		}
-		caps.CipherSuites = append(caps.CipherSuites, CipherSuite(cs))
+	if caps.Proposals, err = tls.ReadUint16Vector[uint16](buf, "", "proposal_type"); err != nil {
+		return nil, err
 	}
-
-	// extensions<V>
-	extBytes, extReadErr := buf.ReadVLBytes()
-	if extReadErr != nil {
-		return nil, extReadErr
+	if caps.Credentials, err = tls.ReadUint16Vector[uint16](buf, "", "credential_type"); err != nil {
+		return nil, err
 	}
-	extReader := tls.NewReader(extBytes)
-	for extReader.Remaining() > 0 {
-		e, extLoopErr := extReader.ReadUint16()
-		if extLoopErr != nil {
-			return nil, fmt.Errorf("reading extension_type: %w", extLoopErr)
-		}
-		caps.Extensions = append(caps.Extensions, e)
-	}
-
-	// proposals<V>
-	propBytes, propReadErr := buf.ReadVLBytes()
-	if propReadErr != nil {
-		return nil, propReadErr
-	}
-	propReader := tls.NewReader(propBytes)
-	for propReader.Remaining() > 0 {
-		p, propErr := propReader.ReadUint16()
-		if propErr != nil {
-			return nil, fmt.Errorf("reading proposal_type: %w", propErr)
-		}
-		caps.Proposals = append(caps.Proposals, p)
-	}
-
-	// credentials<V>
-	credBytes, credErr := buf.ReadVLBytes()
-	if credErr != nil {
-		return nil, credErr
-	}
-	credReader := tls.NewReader(credBytes)
-	for credReader.Remaining() > 0 {
-		c, readErr := credReader.ReadUint16()
-		if readErr != nil {
-			return nil, fmt.Errorf("reading credential_type: %w", readErr)
-		}
-		caps.Credentials = append(caps.Credentials, c)
-	}
-
-	//nolint:nilerr // False positive: credErr was already handled above
 	return caps, nil
 }
 

@@ -69,7 +69,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/thomas-vilte/mls-go/internal/tls"
 )
@@ -252,9 +252,7 @@ func (e *Extensions) Add(ext Extension) error {
 
 	if _, exists := e.extensions[ext.Type]; !exists {
 		e.ordered = append(e.ordered, ext.Type)
-		sort.Slice(e.ordered, func(i, j int) bool {
-			return e.ordered[i] < e.ordered[j]
-		})
+		slices.Sort(e.ordered)
 	}
 
 	e.extensions[ext.Type] = ext

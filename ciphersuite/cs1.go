@@ -54,8 +54,9 @@ func GenerateEd25519KeyPair() (*Ed25519PrivateKey, *Ed25519PublicKey, error) {
 // NewEd25519PrivateKey creates an Ed25519 private key from bytes.
 //
 // Accepts:
-//   - 32 bytes: seed, derives full 64-byte key
-//   - 64 bytes: full private key (seed + public key)
+//   - []byte of 32 bytes: seed, derives full 64-byte key
+//   - []byte of 64 bytes: full private key (seed + public key)
+//   - ed25519.PrivateKey of 64 bytes, used as it is
 //
 // Per RFC 8410 §3, Ed25519 private keys are 64 bytes.
 func NewEd25519PrivateKey(key any) (*Ed25519PrivateKey, error) {
@@ -72,6 +73,11 @@ func NewEd25519PrivateKey(key any) (*Ed25519PrivateKey, error) {
 		return &Ed25519PrivateKey{key: k}, nil
 
 	case ed25519.PrivateKey:
+		// A typed key is used as it is, so it has to be a full key: a short one would make Sign and
+		// PublicBytes panic.
+		if len(k) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("invalid Ed25519 private key length: %d (expected %d)", len(k), ed25519.PrivateKeySize)
+		}
 		return &Ed25519PrivateKey{key: k}, nil
 
 	default:

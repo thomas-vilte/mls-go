@@ -104,26 +104,9 @@ func (r *RequiredCapabilitiesExtension) AddCredential(cred credentials.Credentia
 func (r *RequiredCapabilitiesExtension) Marshal() []byte {
 	buf := tls.NewWriter()
 
-	// extensions_types<V>
-	extBuf := tls.NewWriter()
-	for _, ext := range r.Extensions {
-		extBuf.WriteUint16(uint16(ext))
-	}
-	buf.WriteVLBytes(extBuf.Bytes())
-
-	// proposals_types<V>
-	propBuf := tls.NewWriter()
-	for _, p := range r.Proposals {
-		propBuf.WriteUint16(p)
-	}
-	buf.WriteVLBytes(propBuf.Bytes())
-
-	// credentials_types<V>
-	credBuf := tls.NewWriter()
-	for _, c := range r.Credentials {
-		credBuf.WriteUint16(uint16(c))
-	}
-	buf.WriteVLBytes(credBuf.Bytes())
+	tls.WriteUint16Vector(buf, r.Extensions)  // extension_types<V>
+	tls.WriteUint16Vector(buf, r.Proposals)   // proposal_types<V>
+	tls.WriteUint16Vector(buf, r.Credentials) // credential_types<V>
 
 	return buf.Bytes()
 }
@@ -148,44 +131,17 @@ func (r *RequiredCapabilitiesExtension) Marshal() []byte {
 // // req.Extensions contains the required extension types
 func UnmarshalRequiredCapabilities(data []byte) (*RequiredCapabilitiesExtension, error) {
 	buf := tls.NewReader(data)
-
-	// extensions_types<V>
-	extBytes, err := buf.ReadVLBytes()
-	if err != nil {
-		return nil, fmt.Errorf("reading extensions: %w", err)
-	}
-
-	extValues, err := readUint16Vector(extBytes, "extension_type")
+	extensions, err := tls.ReadUint16Vector[ExtensionType](buf, "extensions", "extension_type")
 	if err != nil {
 		return nil, err
 	}
-	var extensions []ExtensionType
-	for _, ext := range extValues {
-		extensions = append(extensions, ExtensionType(ext))
-	}
-
-	// proposal_types<V>
-	propBytes, err := buf.ReadVLBytes()
-	if err != nil {
-		return nil, fmt.Errorf("reading proposal_types: %w", err)
-	}
-	proposals, err := readUint16Vector(propBytes, "proposal_type")
+	proposals, err := tls.ReadUint16Vector[uint16](buf, "proposal_types", "proposal_type")
 	if err != nil {
 		return nil, err
 	}
-
-	// credential_types<V>
-	credBytes, err := buf.ReadVLBytes()
-	if err != nil {
-		return nil, fmt.Errorf("reading credential_types: %w", err)
-	}
-	credValues, err := readUint16Vector(credBytes, "credential_type")
+	creds, err := tls.ReadUint16Vector[credentials.CredentialType](buf, "credential_types", "credential_type")
 	if err != nil {
 		return nil, err
-	}
-	var creds []credentials.CredentialType
-	for _, c := range credValues {
-		creds = append(creds, credentials.CredentialType(c))
 	}
 
 	// Bytes after credential_types<V> are not part of RequiredCapabilities (RFC 9420 §2.1).
@@ -231,19 +187,9 @@ func (r *RequiredCapabilitiesExtension) Equal(other *RequiredCapabilitiesExtensi
 		return r == other
 	}
 
-	if !extensionTypeSliceEqual(r.Extensions, other.Extensions) {
-		return false
-	}
-
-	if !uint16SliceEqual(r.Proposals, other.Proposals) {
-		return false
-	}
-
-	if !credentialTypeSliceEqual(r.Credentials, other.Credentials) {
-		return false
-	}
-
-	return true
+	return slices.Equal(r.Extensions, other.Extensions) &&
+		slices.Equal(r.Proposals, other.Proposals) &&
+		slices.Equal(r.Credentials, other.Credentials)
 }
 
 // IsEmpty returns true if the extension has no required capabilities.
@@ -289,56 +235,4 @@ func (r *RequiredCapabilitiesExtension) SupportsAll(other *RequiredCapabilitiesE
 // HasCredential checks if a credential type is required.
 func (r *RequiredCapabilitiesExtension) HasCredential(cred credentials.CredentialType) bool {
 	return slices.Contains(r.Credentials, cred)
-}
-
-// Helper functions for slice comparison
-
-func uint16SliceEqual(a, b []uint16) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func extensionTypeSliceEqual(a, b []ExtensionType) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func credentialTypeSliceEqual(a, b []credentials.CredentialType) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// readUint16Vector decodes the body of a vector of uint16 entries. A trailing partial entry is an error.
-func readUint16Vector(data []byte, what string) ([]uint16, error) {
-	r := tls.NewReader(data)
-	var values []uint16
-	for r.Remaining() > 0 {
-		v, err := r.ReadUint16()
-		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", what, err)
-		}
-		values = append(values, v)
-	}
-	return values, nil
 }

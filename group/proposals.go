@@ -3,6 +3,7 @@ package group
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
@@ -316,13 +317,7 @@ func isProposalTypeSupported(proposalType ProposalType, capabilities *keypackage
 		return false
 	}
 
-	for _, supportedType := range capabilities.Proposals {
-		if uint16(proposalType) == supportedType {
-			return true
-		}
-	}
-
-	return false
+	return slices.Contains(capabilities.Proposals, uint16(proposalType))
 }
 
 // validateAddProposal validates an Add proposal.
