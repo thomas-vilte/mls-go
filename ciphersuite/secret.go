@@ -256,9 +256,7 @@ func (s *Secret) Equal(other *Secret) bool {
 // does not optimize away this function (it might consider it has no side effects).
 func (s *Secret) SecureZero() {
 	if s != nil && s.Value != nil {
-		for i := range s.Value {
-			s.Value[i] = 0
-		}
+		clear(s.Value)
 		// Ensure SecureZero is not optimized away
 		runtime.KeepAlive(s)
 	}

@@ -2,6 +2,7 @@ package ciphersuite
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"testing"
 )
 
@@ -558,6 +559,10 @@ func TestEd25519_InvalidKeyLength(t *testing.T) {
 	_, err := NewEd25519PrivateKey([]byte{0x01, 0x02})
 	if err == nil {
 		t.Error("NewEd25519PrivateKey should fail with short key")
+	}
+	_, err = NewEd25519PrivateKey(ed25519.PrivateKey{0x01, 0x02})
+	if err == nil {
+		t.Error("NewEd25519PrivateKey should fail with a short typed key")
 	}
 
 	// Public key too short

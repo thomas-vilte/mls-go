@@ -3,7 +3,7 @@ package treesync
 import (
 	"crypto/ecdh"
 	"crypto/rand"
-	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
@@ -156,20 +156,20 @@ func TestAddLeafKeepsUnmergedLeavesSortedAndSkipsBlankNodes(t *testing.T) {
 	if idx, _ := tree.AddLeaf(LeafNodeData{EncryptionKey: []byte{9}}); idx != 1 {
 		t.Fatalf("AddLeaf used leaf %d, want 1", idx)
 	}
-	if got := tree.Nodes[root].UnmergedLeaves; !reflect.DeepEqual(got, []LeafIndex{1, 3}) {
+	if got := tree.Nodes[root].UnmergedLeaves; !slices.Equal(got, []LeafIndex{1, 3}) {
 		t.Errorf("root unmerged_leaves=%v, want [1 3]", got)
 	}
 	if got := tree.Nodes[1].UnmergedLeaves; len(got) != 0 {
 		t.Errorf("blank node 1 got unmerged_leaves %v", got)
 	}
 	// RatchetTree.Clone shares the unmerged_leaves arrays, so the insert must not write through them.
-	if got := before.Nodes[root].UnmergedLeaves; !reflect.DeepEqual(got, []LeafIndex{3}) {
+	if got := before.Nodes[root].UnmergedLeaves; !slices.Equal(got, []LeafIndex{3}) {
 		t.Errorf("clone taken before AddLeaf now has root unmerged_leaves %v, want [3]", got)
 	}
 
 	// Adding a leaf that is already listed does not repeat it.
 	tree.addToUnmergedLeaves(3)
-	if got := tree.Nodes[root].UnmergedLeaves; !reflect.DeepEqual(got, []LeafIndex{1, 3}) {
+	if got := tree.Nodes[root].UnmergedLeaves; !slices.Equal(got, []LeafIndex{1, 3}) {
 		t.Errorf("root unmerged_leaves after adding leaf 3 again=%v, want [1 3]", got)
 	}
 }

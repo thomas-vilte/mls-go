@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"sync"
 	"sync/atomic"
 
 	"github.com/thomas-vilte/mls-go/treesync"
@@ -29,35 +28,35 @@ type Server struct {
 	proto.UnimplementedMLSClientServer
 
 	// stateID -> *group.Group
-	groups sync.Map
+	groups lockedMap[uint32, *group.Group]
 
 	// stateID -> *branchParent, captured when the group reaches that state.
-	branchParents sync.Map
+	branchParents lockedMap[uint32, *branchParent]
 
 	// transactionID -> *keyPackageTransaction (pending)
-	transactions sync.Map
+	transactions lockedMap[uint32, *keyPackageTransaction]
 
 	// stateID -> *ciphersuite.SignaturePrivateKey
-	signers sync.Map
+	signers lockedMap[uint32, *ciphersuite.SignaturePrivateKey]
 
 	// reinitID -> *reInitState (pending reinit flow)
-	reinits sync.Map
+	reinits lockedMap[uint32, *reInitState]
 
 	// externalSignerID -> *ciphersuite.SignaturePrivateKey
-	externalSigners sync.Map
+	externalSigners lockedMap[uint32, *ciphersuite.SignaturePrivateKey]
 
 	// transactionID -> map[string][]byte  (PSKs stored before the transaction joins)
-	txPsks sync.Map
+	txPsks lockedMap[uint32, *lockedMap[string, []byte]]
 
 	// stateID -> bool  (whether to use PrivateMessage for handshake messages)
-	encryptHandshake sync.Map
+	encryptHandshake lockedMap[uint32, bool]
 
 	// nextID is a single monotonic counter shared by all handle types (groups,
 	// transactions, signers, reinits) so that IDs never collide across maps.
 	// StorePSK uses state_or_transaction_id and must be able to distinguish a
 	// group-state ID from a transaction ID; using a shared pool guarantees each
 	// handle is globally unique.
-	nextID uint32
+	nextID atomic.Uint32
 }
 
 // keyPackageTransaction stores pending key package data
@@ -115,26 +114,16 @@ func (s *Server) deleteGroup(id uint32) {
 	s.groups.Delete(id)
 }
 
-func (s *Server) generateStateID() uint32 {
-	return atomic.AddUint32(&s.nextID, 1)
-}
-
-func (s *Server) generateTransactionID() uint32 {
-	return atomic.AddUint32(&s.nextID, 1)
-}
-
-func (s *Server) generateSignerID() uint32 {
-	return atomic.AddUint32(&s.nextID, 1)
-}
-
-func (s *Server) generateReinitID() uint32 {
-	return atomic.AddUint32(&s.nextID, 1)
+// newID returns a new handle ID, for a group state, a transaction, a signer or a reinit: they share one
+// counter (see nextID).
+func (s *Server) newID() uint32 {
+	return s.nextID.Add(1)
 }
 
 // isEncryptHandshake reports whether the given stateID has encrypt_handshake=true.
 func (s *Server) isEncryptHandshake(stateID uint32) bool {
-	v, ok := s.encryptHandshake.Load(stateID)
-	return ok && v.(bool)
+	v, _ := s.encryptHandshake.Load(stateID)
+	return v
 }
 
 // propagateEncryptHandshake copies the encrypt_handshake flag from one state to another.
@@ -215,7 +204,7 @@ func (s *Server) CreateGroup(_ context.Context, req *proto.CreateGroupRequest) (
 	}
 
 	// Store signer key for later use
-	stateID := s.generateStateID()
+	stateID := s.newID()
 	s.storeGroup(stateID, g)
 	s.signers.Store(stateID, sigPrivKey)
 	if req.EncryptHandshake {
@@ -258,7 +247,7 @@ func (s *Server) CreateKeyPackage(_ context.Context, req *proto.CreateKeyPackage
 		sigKeyBytes = ecdhKey.Bytes()
 	}
 
-	txID := s.generateTransactionID()
+	txID := s.newID()
 	s.transactions.Store(txID, &keyPackageTransaction{
 		KeyPackage: kp,
 		PrivKeys:   privKeys,
@@ -276,11 +265,10 @@ func (s *Server) CreateKeyPackage(_ context.Context, req *proto.CreateKeyPackage
 // JoinGroup joins via Welcome
 func (s *Server) JoinGroup(ctx context.Context, req *proto.JoinGroupRequest) (*proto.JoinGroupResponse, error) {
 	// Get transaction
-	txVal, ok := s.transactions.Load(req.TransactionId)
+	tx, ok := s.transactions.Load(req.TransactionId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "transaction not found: %d", req.TransactionId)
 	}
-	tx := txVal.(*keyPackageTransaction)
 	// The KeyPackage is one-use; delete the transaction after joining.
 	defer s.transactions.Delete(req.TransactionId)
 
@@ -295,13 +283,11 @@ func (s *Server) JoinGroup(ctx context.Context, req *proto.JoinGroupRequest) (*p
 	// PSKs held by other states made each joined group carry a copy of all of
 	// them, and the interop server ran out of memory in the stress run.
 	var externalPsks map[string][]byte
-	if psksRaw, ok := s.txPsks.LoadAndDelete(req.TransactionId); ok {
-		psksMap := psksRaw.(*sync.Map)
-		externalPsks = make(map[string][]byte)
-		psksMap.Range(func(k, v any) bool {
-			externalPsks[k.(string)] = v.([]byte)
-			return true
-		})
+	if psks, ok := s.txPsks.LoadAndDelete(req.TransactionId); ok {
+		// The map is cloned as StorePSK may still be filling it; one that was just created is empty.
+		if externalPsks = psks.Clone(); externalPsks == nil {
+			externalPsks = map[string][]byte{}
+		}
 	}
 
 	// Join group. A tree sent apart from the Welcome is validated like the ratchet_tree extension.
@@ -316,7 +302,7 @@ func (s *Server) JoinGroup(ctx context.Context, req *proto.JoinGroupRequest) (*p
 		return nil, status.Errorf(codes.Internal, "joining group: %v", err)
 	}
 
-	stateID := s.generateStateID()
+	stateID := s.newID()
 	s.storeGroup(stateID, g)
 	// Preserve the joiner's signature key so GroupInfo and Protect work after joining.
 	s.signers.Store(stateID, tx.PrivKeys.GetSignaturePrivateKey())
@@ -334,18 +320,16 @@ func (s *Server) JoinGroup(ctx context.Context, req *proto.JoinGroupRequest) (*p
 
 // GroupInfo returns the GroupInfo for a group
 func (s *Server) GroupInfo(_ context.Context, req *proto.GroupInfoRequest) (*proto.GroupInfoResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	// Get signer key
-	signerVal, ok := s.signers.Load(req.StateId)
+	signerPrivKey, ok := s.signers.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.Internal, "signer key not found for state: %d", req.StateId)
 	}
-	signerPrivKey := signerVal.(*ciphersuite.SignaturePrivateKey)
 
 	groupInfo, err := g.GetGroupInfo(signerPrivKey)
 	if err != nil {
@@ -367,11 +351,10 @@ func (s *Server) GroupInfo(_ context.Context, req *proto.GroupInfoRequest) (*pro
 
 // StateAuth returns the state authentication secret (epoch authenticator)
 func (s *Server) StateAuth(_ context.Context, req *proto.StateAuthRequest) (*proto.StateAuthResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	return &proto.StateAuthResponse{
 		StateAuthSecret: g.EpochAuthenticator(),
@@ -380,11 +363,10 @@ func (s *Server) StateAuth(_ context.Context, req *proto.StateAuthRequest) (*pro
 
 // Export exports a secret using the MLS exporter
 func (s *Server) Export(_ context.Context, req *proto.ExportRequest) (*proto.ExportResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	exported, err := g.Export(req.Label, req.Context, int(req.KeyLength))
 	if err != nil {
@@ -398,17 +380,15 @@ func (s *Server) Export(_ context.Context, req *proto.ExportRequest) (*proto.Exp
 
 // Protect encrypts an application message for the group (RFC 9420 §6.3).
 func (s *Server) Protect(_ context.Context, req *proto.ProtectRequest) (*proto.ProtectResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
-	signerVal, ok := s.signers.Load(req.StateId)
+	sigKey, ok := s.signers.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.Internal, "signer key not found for state: %d", req.StateId)
 	}
-	sigKey := signerVal.(*ciphersuite.SignaturePrivateKey)
 
 	pm, err := g.SendApplicationMessage(req.Plaintext, req.AuthenticatedData, sigKey)
 	if err != nil {
@@ -422,11 +402,10 @@ func (s *Server) Protect(_ context.Context, req *proto.ProtectRequest) (*proto.P
 
 // Unprotect decrypts an application message (RFC 9420 §6.3).
 func (s *Server) Unprotect(_ context.Context, req *proto.UnprotectRequest) (*proto.UnprotectResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	msg, err := framing.UnmarshalMLSMessage(req.Ciphertext)
 	if err != nil {
@@ -458,14 +437,12 @@ func (s *Server) StorePSK(_ context.Context, req *proto.StorePSKRequest) (*proto
 	if _, ok := s.transactions.Load(id); ok {
 		// The id refers to a key-package transaction (joiner not yet in a group).
 		// Buffer the PSK so JoinGroup can pass it to JoinFromWelcome.
-		psksRaw, _ := s.txPsks.LoadOrStore(id, &sync.Map{})
-		psksMap := psksRaw.(*sync.Map)
-		psksMap.Store(string(req.PskId), append([]byte(nil), req.PskSecret...))
+		psks, _ := s.txPsks.LoadOrStore(id, &lockedMap[string, []byte]{})
+		psks.Store(string(req.PskId), append([]byte(nil), req.PskSecret...))
 		return &proto.StorePSKResponse{}, nil
 	}
-	if gVal, ok := s.groups.Load(id); ok {
+	if g, ok := s.groups.Load(id); ok {
 		// Existing group member: load directly into the group's PSK cache.
-		g := gVal.(*group.Group)
 		g.LoadPsk(req.PskId, req.PskSecret)
 		return &proto.StorePSKResponse{}, nil
 	}
@@ -560,7 +537,7 @@ func (s *Server) ExternalJoin(_ context.Context, req *proto.ExternalJoinRequest)
 	}
 	commitData := framing.NewMLSMessagePublic(pm).Marshal()
 
-	stateID := s.generateStateID()
+	stateID := s.newID()
 	s.storeGroup(stateID, g)
 	s.signers.Store(stateID, sigPrivKey)
 
@@ -579,11 +556,10 @@ func (s *Server) ExternalJoin(_ context.Context, req *proto.ExternalJoinRequest)
 // The returned bytes are the raw Proposal TLV, used by the test runner to
 // reference proposals by value in subsequent Commit and HandleCommit calls.
 func (s *Server) AddProposal(_ context.Context, req *proto.AddProposalRequest) (*proto.ProposalResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	kp, err := unmarshalKeyPackageAnyFormat(req.KeyPackage)
 	if err != nil {
@@ -601,17 +577,15 @@ func (s *Server) AddProposal(_ context.Context, req *proto.AddProposalRequest) (
 // UpdateProposal creates an Update proposal (RFC 9420 §12.1.2).
 // Generates a fresh HPKE leaf key and signs the new leaf node.
 func (s *Server) UpdateProposal(_ context.Context, req *proto.UpdateProposalRequest) (*proto.ProposalResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
-	signerVal, ok := s.signers.Load(req.StateId)
+	sigKey, ok := s.signers.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.Internal, "signer key not found for state: %d", req.StateId)
 	}
-	sigKey := signerVal.(*ciphersuite.SignaturePrivateKey)
 
 	proposal, err := g.SelfUpdate(sigKey)
 	if err != nil {
@@ -626,11 +600,10 @@ func (s *Server) UpdateProposal(_ context.Context, req *proto.UpdateProposalRequ
 // Searches members by identity bytes to find the target leaf index.
 // RemoveMember stores the proposal in g.Proposals() (RFC 9420 §12.1).
 func (s *Server) RemoveProposal(_ context.Context, req *proto.RemoveProposalRequest) (*proto.ProposalResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	// Find member by identity. Iterate Members map directly: after removals the
 	// tree is sparse, so MemberCount() as a loop bound would miss high leaf indices.
@@ -657,11 +630,10 @@ func (s *Server) RemoveProposal(_ context.Context, req *proto.RemoveProposalRequ
 
 // ExternalPSKProposal creates an external PSK proposal (RFC 9420 §12.1.4).
 func (s *Server) ExternalPSKProposal(_ context.Context, req *proto.ExternalPSKProposalRequest) (*proto.ProposalResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	// RFC §8.4: psk_nonce MUST be a fresh random value of length KDF.Nh.
 	nonce := make([]byte, g.CipherSuite().HashLength())
@@ -679,11 +651,10 @@ func (s *Server) ExternalPSKProposal(_ context.Context, req *proto.ExternalPSKPr
 // ResumptionPSKProposal creates a resumption PSK proposal (RFC 9420 §12.1.4 / §8.4).
 // EpochId is the MLS epoch number whose resumption secret should be referenced.
 func (s *Server) ResumptionPSKProposal(_ context.Context, req *proto.ResumptionPSKProposalRequest) (*proto.ProposalResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	nonce := make([]byte, g.CipherSuite().HashLength())
 	if _, err := rand.Read(nonce); err != nil {
@@ -710,11 +681,10 @@ func (s *Server) ResumptionPSKProposal(_ context.Context, req *proto.ResumptionP
 
 // GroupContextExtensionsProposal creates a GroupContextExtensions proposal (RFC 9420 §12.1.7).
 func (s *Server) GroupContextExtensionsProposal(_ context.Context, req *proto.GroupContextExtensionsProposalRequest) (*proto.ProposalResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	exts := make([]group.Extension, len(req.Extensions))
 	for i, e := range req.Extensions {
@@ -733,9 +703,8 @@ func (s *Server) GroupContextExtensionsProposal(_ context.Context, req *proto.Gr
 // g.RegisterProposalRef so that commits from other actors that reference the proposal
 // byReference can be resolved by ProcessReceivedCommit.
 func (s *Server) proposalResponse(g *group.Group, stateID uint32, proposal *group.Proposal) (*proto.ProposalResponse, error) {
-	signerVal, ok := s.signers.Load(stateID)
+	sigKey, ok := s.signers.Load(stateID)
 	if ok {
-		sigKey := signerVal.(*ciphersuite.SignaturePrivateKey)
 		msgBytes, err := g.SignProposalAsPublicMessage(proposal, sigKey)
 		if err == nil {
 			// Compute ProposalRef from the AuthenticatedContent of the signed message
@@ -853,17 +822,15 @@ func (s *Server) proposalFromDescription(g *group.Group, desc *proto.ProposalDes
 //
 // HandlePendingCommit is a no-op after this (MergeCommit already applied).
 func (s *Server) Commit(_ context.Context, req *proto.CommitRequest) (*proto.CommitResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
-	signerVal, ok := s.signers.Load(req.StateId)
+	sigKey, ok := s.signers.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.Internal, "signer key not found for state: %d", req.StateId)
 	}
-	sigKey := signerVal.(*ciphersuite.SignaturePrivateKey)
 
 	// Add byReference proposals from other actors that aren't in g.Proposals() yet.
 	//
@@ -944,7 +911,7 @@ func (s *Server) Commit(_ context.Context, req *proto.CommitRequest) (*proto.Com
 	// Commit advances the group before HandlePendingCommit replaces its state ID.
 	// Refresh an existing snapshot without recreating one for a state that was freed.
 	if parent, ok := s.branchParents.Load(req.StateId); ok {
-		s.branchParents.CompareAndSwap(req.StateId, parent, captureBranchParent(g))
+		compareAndSwap(&s.branchParents, req.StateId, parent, captureBranchParent(g))
 	}
 
 	// Collect key packages of newly added members from the commit's proposals.
@@ -1018,11 +985,10 @@ func (s *Server) Commit(_ context.Context, req *proto.CommitRequest) (*proto.Com
 // ProcessReceivedCommit takes *framing.AuthenticatedContent and uses the
 // receiver's own HPKE private key (g.MyLeafEncryptionKey) to decrypt path secrets.
 func (s *Server) HandleCommit(_ context.Context, req *proto.HandleCommitRequest) (*proto.HandleCommitResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	// Parse commit from MLSMessage wire bytes.
 	msg, err := framing.UnmarshalMLSMessage(req.Commit)
@@ -1092,7 +1058,7 @@ func (s *Server) HandleCommit(_ context.Context, req *proto.HandleCommitRequest)
 		return nil, status.Errorf(codes.Internal, "processing commit: %v", err)
 	}
 
-	newStateID := s.generateStateID()
+	newStateID := s.newID()
 	s.storeGroup(newStateID, g)
 	if signerVal, ok := s.signers.Load(req.StateId); ok {
 		s.signers.Store(newStateID, signerVal)
@@ -1114,11 +1080,10 @@ func (s *Server) HandleCommit(_ context.Context, req *proto.HandleCommitRequest)
 // HandlePendingCommit is called the group is already in the new epoch.
 // We assign a new state ID for the already-advanced group state.
 func (s *Server) HandlePendingCommit(_ context.Context, req *proto.HandlePendingCommitRequest) (*proto.HandleCommitResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	// If for any reason the commit was not yet merged (e.g. state is StatePendingCommit),
 	// apply it now. Otherwise this is a no-op (Commit already merged above).
@@ -1128,7 +1093,7 @@ func (s *Server) HandlePendingCommit(_ context.Context, req *proto.HandlePending
 		}
 	}
 
-	newStateID := s.generateStateID()
+	newStateID := s.newID()
 	s.storeGroup(newStateID, g)
 	if signerVal, ok := s.signers.Load(req.StateId); ok {
 		s.signers.Store(newStateID, signerVal)
@@ -1146,11 +1111,10 @@ func (s *Server) HandlePendingCommit(_ context.Context, req *proto.HandlePending
 
 // ReInitProposal creates a ReInit proposal and stores it in the group (RFC 9420 §12.1.5).
 func (s *Server) ReInitProposal(_ context.Context, req *proto.ReInitProposalRequest) (*proto.ProposalResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 	reinitCS, err := toCipherSuite(req.CipherSuite)
 	if err != nil {
 		return nil, err
@@ -1183,11 +1147,10 @@ func (s *Server) ReInitCommit(ctx context.Context, req *proto.CommitRequest) (*p
 // epoch's EpochSecrets. A fresh KeyPackage for the new group's cipher suite is
 // generated and stored under a reinit_id for use by ReInitWelcome later.
 func (s *Server) HandlePendingReInitCommit(_ context.Context, req *proto.HandlePendingCommitRequest) (*proto.HandleReInitCommitResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 	// The old group state is consumed by the reinit commit; free it now.
 	defer s.freeState(req.StateId)
 
@@ -1205,11 +1168,10 @@ func (s *Server) HandlePendingReInitCommit(_ context.Context, req *proto.HandleP
 // Parses the commit, processes it via ProcessReceivedCommit, then extracts
 // the ReInit proposal to bootstrap the pending reinit state.
 func (s *Server) HandleReInitCommit(_ context.Context, req *proto.HandleCommitRequest) (*proto.HandleReInitCommitResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 	// The old group state is consumed by the reinit commit; free it now.
 	defer s.freeState(req.StateId)
 
@@ -1320,7 +1282,7 @@ func (s *Server) finalizeReInitCommit(g *group.Group) (*proto.HandleReInitCommit
 		return nil, status.Errorf(codes.Internal, "generating reinit key package: %v", err)
 	}
 
-	reinitID := s.generateReinitID()
+	reinitID := s.newID()
 	s.reinits.Store(reinitID, &reInitState{
 		ReInit:           reInitProposal,
 		ResumptionSecret: resumptionSecret,
@@ -1346,11 +1308,10 @@ func (s *Server) finalizeReInitCommit(g *group.Group) (*proto.HandleReInitCommit
 // Uses NewGroupFromReInit to create the new group (epoch 0), then adds all
 // provided key packages as Add proposals, commits, and returns a Welcome.
 func (s *Server) ReInitWelcome(_ context.Context, req *proto.ReInitWelcomeRequest) (*proto.CreateSubgroupResponse, error) {
-	ri, ok := s.reinits.Load(req.ReinitId)
+	state, ok := s.reinits.Load(req.ReinitId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "reinit not found: %d", req.ReinitId)
 	}
-	state := ri.(*reInitState)
 	defer s.reinits.Delete(req.ReinitId)
 
 	newGroup, err := group.NewGroupFromReInit(
@@ -1407,7 +1368,7 @@ func (s *Server) ReInitWelcome(_ context.Context, req *proto.ReInitWelcomeReques
 		welcomeData = (&framing.MLSMessage{Welcome: welcome.Marshal()}).Marshal()
 	}
 
-	stateID := s.generateStateID()
+	stateID := s.newID()
 	s.storeGroup(stateID, newGroup)
 	s.signers.Store(stateID, state.SigPrivKey)
 
@@ -1426,11 +1387,10 @@ func (s *Server) ReInitWelcome(_ context.Context, req *proto.ReInitWelcomeReques
 
 // HandleReInitWelcome joins the new group via a Welcome after reinitialization.
 func (s *Server) HandleReInitWelcome(ctx context.Context, req *proto.HandleReInitWelcomeRequest) (*proto.JoinGroupResponse, error) {
-	ri, ok := s.reinits.Load(req.ReinitId)
+	state, ok := s.reinits.Load(req.ReinitId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "reinit not found: %d", req.ReinitId)
 	}
-	state := ri.(*reInitState)
 	defer s.reinits.Delete(req.ReinitId)
 
 	welcome, err := unmarshalWelcomeAnyFormat(req.Welcome)
@@ -1464,7 +1424,7 @@ func (s *Server) HandleReInitWelcome(ctx context.Context, req *proto.HandleReIni
 		return nil, status.Error(codes.InvalidArgument, "reinit welcome requires a reinit resumption PSK")
 	}
 
-	stateID := s.generateStateID()
+	stateID := s.newID()
 	s.storeGroup(stateID, newGroup)
 	s.signers.Store(stateID, state.SigPrivKey)
 
@@ -1480,17 +1440,15 @@ func (s *Server) HandleReInitWelcome(ctx context.Context, req *proto.HandleReIni
 // own identity, adds every provided KeyPackage as an Add proposal, commits,
 // and returns the Welcome plus the new state_id.
 func (s *Server) CreateBranch(_ context.Context, req *proto.CreateBranchRequest) (*proto.CreateSubgroupResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	oldGroup, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	oldGroup := gVal.(*group.Group)
 
-	signerVal, ok := s.signers.Load(req.StateId)
+	sigKey, ok := s.signers.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.Internal, "signer not found for state: %d", req.StateId)
 	}
-	sigKey := signerVal.(*ciphersuite.SignaturePrivateKey)
 
 	cs := oldGroup.CipherSuite()
 
@@ -1578,7 +1536,7 @@ func (s *Server) CreateBranch(_ context.Context, req *proto.CreateBranchRequest)
 		ratchetTreeData = newGroup.MarshalRatchetTreeRFC()
 	}
 
-	stateID := s.generateStateID()
+	stateID := s.newID()
 	s.storeGroup(stateID, newGroup)
 	s.signers.Store(stateID, newSigKey)
 
@@ -1594,20 +1552,18 @@ func (s *Server) CreateBranch(_ context.Context, req *proto.CreateBranchRequest)
 //
 // The state ID identifies the member's old group and the transaction ID identifies their pending KeyPackage.
 func (s *Server) HandleBranch(ctx context.Context, req *proto.HandleBranchRequest) (*proto.HandleBranchResponse, error) {
-	parentVal, ok := s.branchParents.Load(req.StateId)
+	parent, ok := s.branchParents.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "branch parent state not found: %d", req.StateId)
 	}
-	parent := parentVal.(*branchParent)
 	if len(parent.psk) == 0 {
 		return nil, status.Errorf(codes.FailedPrecondition, "branch parent has no resumption PSK: %d", req.StateId)
 	}
 
-	txVal, ok := s.transactions.Load(req.TransactionId)
+	tx, ok := s.transactions.Load(req.TransactionId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "transaction not found: %d", req.TransactionId)
 	}
-	tx := txVal.(*keyPackageTransaction)
 	defer s.transactions.Delete(req.TransactionId)
 
 	welcome, err := unmarshalWelcomeAnyFormat(req.Welcome)
@@ -1640,7 +1596,7 @@ func (s *Server) HandleBranch(ctx context.Context, req *proto.HandleBranchReques
 		return nil, status.Error(codes.InvalidArgument, "branch welcome requires a branch resumption PSK")
 	}
 
-	stateID := s.generateStateID()
+	stateID := s.newID()
 	s.storeGroup(stateID, newGroup)
 	s.signers.Store(stateID, tx.PrivKeys.GetSignaturePrivateKey())
 
@@ -1698,7 +1654,7 @@ func (s *Server) NewMemberAddProposal(_ context.Context, req *proto.NewMemberAdd
 		sigKeyBytes, _ = privKeys.SignatureKey.Bytes()
 	}
 
-	txID := s.generateTransactionID()
+	txID := s.newID()
 	s.transactions.Store(txID, &keyPackageTransaction{
 		KeyPackage: kp,
 		PrivKeys:   privKeys,
@@ -1741,7 +1697,7 @@ func (s *Server) CreateExternalSigner(_ context.Context, req *proto.CreateExtern
 	// VL(signature_key) || Credential_inline (no extra VL wrapper on credential).
 	extSenderBytes := append(mlsVLBytes(sigPubBytes), credBytes...)
 
-	signerID := s.generateSignerID()
+	signerID := s.newID()
 	s.externalSigners.Store(signerID, sigPrivKey)
 
 	return &proto.CreateExternalSignerResponse{
@@ -1759,11 +1715,10 @@ func (s *Server) CreateExternalSigner(_ context.Context, req *proto.CreateExtern
 //
 // The current ExternalSenders list (if any) is preserved; the new entry is appended.
 func (s *Server) AddExternalSigner(_ context.Context, req *proto.AddExternalSignerRequest) (*proto.ProposalResponse, error) {
-	gVal, ok := s.groups.Load(req.StateId)
+	g, ok := s.groups.Load(req.StateId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "group not found: %d", req.StateId)
 	}
-	g := gVal.(*group.Group)
 
 	const extTypeExternalSenders = 0x0005
 
@@ -1813,11 +1768,10 @@ func (s *Server) AddExternalSigner(_ context.Context, req *proto.AddExternalSign
 // (RFC 9420 §12.1.8.1). The proposal is wrapped in a PublicMessage with
 // SenderType=external and signed with the external signer's private key.
 func (s *Server) ExternalSignerProposal(_ context.Context, req *proto.ExternalSignerProposalRequest) (*proto.ProposalResponse, error) {
-	signerVal, ok := s.externalSigners.Load(req.SignerId)
+	signerKey, ok := s.externalSigners.Load(req.SignerId)
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "external signer not found: %d", req.SignerId)
 	}
-	signerKey := signerVal.(*ciphersuite.SignaturePrivateKey)
 
 	groupInfo, err := unmarshalGroupInfoAnyFormat(req.GroupInfo)
 	if err != nil {
@@ -1965,8 +1919,8 @@ func extractByReferenceProposal(propBytes []byte, g *group.Group) (rawProposal [
 	if msg, err := framing.UnmarshalMLSMessage(propBytes); err == nil {
 		// PublicMessage path (public mode).
 		if msg.PublicMessage != nil {
-			if body, ok := msg.PublicMessage.Content.Body.(framing.ProposalBody); ok {
-				if p, err := group.UnmarshalProposal(body.Data); err == nil {
+			if data, ok := msg.PublicMessage.Content.ProposalData(); ok {
+				if p, err := group.UnmarshalProposal(data); err == nil {
 					// Compute ProposalRef from the AuthenticatedContent bytes.
 					ac := &framing.AuthenticatedContent{
 						WireFormat: framing.WireFormatPublicMessage,
@@ -1974,7 +1928,7 @@ func extractByReferenceProposal(propBytes []byte, g *group.Group) (rawProposal [
 						Auth:       msg.PublicMessage.Auth,
 					}
 					ref := group.ComputeProposalRef(ac.Marshal(), g.CipherSuite())
-					return body.Data, p, ref, nil
+					return data, p, ref, nil
 				}
 			}
 		}
@@ -1997,11 +1951,11 @@ func extractByReferenceProposal(propBytes []byte, g *group.Group) (rawProposal [
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("decrypting byReference proposal: %w", err)
 			}
-			body, ok := ac.Content.Body.(framing.ProposalBody)
+			data, ok := ac.Content.ProposalData()
 			if !ok {
 				return nil, nil, nil, fmt.Errorf("byReference PrivateMessage does not carry a proposal")
 			}
-			p, err := group.UnmarshalProposal(body.Data)
+			p, err := group.UnmarshalProposal(data)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("parsing byReference proposal from PrivateMessage: %w", err)
 			}
@@ -2011,7 +1965,7 @@ func extractByReferenceProposal(propBytes []byte, g *group.Group) (rawProposal [
 				Auth:       ac.Auth,
 			}
 			ref := group.ComputeProposalRef(acForRef.Marshal(), g.CipherSuite())
-			return body.Data, p, ref, nil
+			return data, p, ref, nil
 		}
 	}
 	// Fall back: raw proposal bytes (group.ProposalMarshal output). No ref available.

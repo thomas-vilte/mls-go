@@ -79,6 +79,9 @@ func NewSignaturePrivateKey(priv *ecdsa.PrivateKey) *SignaturePrivateKey {
 }
 
 // NewEd25519SignaturePrivateKey creates a wrapper from an Ed25519 private key.
+// priv must be a full 64-byte key, as crypto/ed25519 expects: signing with a key of any other length
+// panics, as ed25519.Sign does. PublicKey panics for a key shorter than 32 bytes and gives a wrong
+// public key for one of 32 to 63 bytes.
 func NewEd25519SignaturePrivateKey(priv ed25519.PrivateKey) *SignaturePrivateKey {
 	return &SignaturePrivateKey{scheme: ED25519, ed25519Key: priv}
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -105,7 +106,10 @@ func (ds *deliveryService) handleCreateGroup(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	ds.groups[groupID] = &groupState{keyPackages: make(map[string][]byte)}
+	// sseClients is guarded by sseMu, which broadcast and the event streams take without mu.
+	ds.sseMu.Lock()
 	ds.sseClients[groupID] = make(map[chan sseEvent]struct{})
+	ds.sseMu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(createGroupResponse{GroupID: groupID})
@@ -248,14 +252,11 @@ func (ds *deliveryService) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming not supported", http.StatusInternalServerError)
-		return
-	}
+	// The ResponseController also reaches the Flush of a ResponseWriter that wraps another.
+	rc := http.NewResponseController(w)
 	// The server's WriteTimeout would end the stream; an event stream has no write deadline. The
 	// heartbeat below and the request context end it instead.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	ch := make(chan sseEvent, 32)
 	ds.sseMu.Lock()
@@ -272,7 +273,17 @@ func (ds *deliveryService) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	flusher.Flush()
+	err := rc.Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		// Nothing was sent when the writer cannot flush, so the client can still get an error.
+		w.Header().Del("Cache-Control")
+		w.Header().Del("Connection")
+		http.Error(w, "streaming not supported", http.StatusInternalServerError)
+		return
+	}
+	if err != nil {
+		return
+	}
 
 	heartbeat := time.NewTicker(sseHeartbeat)
 	defer heartbeat.Stop()
@@ -284,7 +295,9 @@ func (ds *deliveryService) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
+			if err := rc.Flush(); err != nil {
+				return
+			}
 		case event := <-ch:
 			payload, err := json.Marshal(event)
 			if err != nil {
@@ -293,7 +306,9 @@ func (ds *deliveryService) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
 				return
 			}
-			flusher.Flush()
+			if err := rc.Flush(); err != nil {
+				return
+			}
 		}
 	}
 }

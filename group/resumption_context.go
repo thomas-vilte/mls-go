@@ -3,6 +3,7 @@ package group
 import (
 	"bytes"
 	"fmt"
+	"slices"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
@@ -203,14 +204,7 @@ func treeCredentials(tree *treesync.RatchetTree) []*credentials.Credential {
 // firstUnmatched returns the first credential of from that has no equivalent in in, or nil.
 func firstUnmatched(from, in []*credentials.Credential, equivalent IdentityEquivalence) *credentials.Credential {
 	for _, a := range from {
-		found := false
-		for _, b := range in {
-			if equivalent(a, b) {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.ContainsFunc(in, func(b *credentials.Credential) bool { return equivalent(a, b) }) {
 			return a
 		}
 	}

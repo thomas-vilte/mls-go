@@ -2,8 +2,11 @@ package tls
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -702,5 +705,36 @@ func TestReadMLSVarintRejectsNonMinimalFourByteEncoding(t *testing.T) {
 	r := NewReader([]byte{0x80, 0x00, 0x00, 0x40}) // 64 encoded in 4 bytes
 	if _, err := r.ReadMLSVarint(); err == nil {
 		t.Fatal("expected error for non-minimal 4-byte varint")
+	}
+}
+
+// TestUint16Vector checks that ReadUint16Vector reads what WriteUint16Vector writes, an empty vector as
+// nil, and that its errors carry the names it is given.
+func TestUint16Vector(t *testing.T) {
+	type kind uint16
+	w := NewWriter()
+	WriteUint16Vector(w, []kind{1, 0x0102, 0xffff})
+	WriteUint16Vector[kind](w, nil)
+	if got, want := w.Bytes(), []byte{6, 0, 1, 1, 2, 0xff, 0xff, 0}; !bytes.Equal(got, want) {
+		t.Fatalf("WriteUint16Vector wrote %x, want %x", got, want)
+	}
+	r := NewReader(w.Bytes())
+	got, err := ReadUint16Vector[kind](r, "kinds", "kind")
+	if err != nil || !slices.Equal(got, []kind{1, 0x0102, 0xffff}) {
+		t.Fatalf("ReadUint16Vector = %v, %v", got, err)
+	}
+	if got, err := ReadUint16Vector[kind](r, "kinds", "kind"); err != nil || got != nil {
+		t.Fatalf("ReadUint16Vector of an empty vector = %#v, %v; want nil, nil", got, err)
+	}
+
+	odd := []byte{3, 0, 1, 2}
+	if _, err := ReadUint16Vector[kind](NewReader(odd), "kinds", "kind"); !errors.Is(err, ErrBufferUnderrun) || !strings.HasPrefix(err.Error(), "reading kind: ") {
+		t.Fatalf("partial entry: error = %v, want a wrapped ErrBufferUnderrun naming the entry", err)
+	}
+	if _, err := ReadUint16Vector[kind](NewReader(odd), "", ""); err != ErrBufferUnderrun {
+		t.Fatalf("partial entry without names: error = %v, want ErrBufferUnderrun as it is", err)
+	}
+	if _, err := ReadUint16Vector[kind](NewReader([]byte{4, 0}), "kinds", "kind"); err == nil || !strings.HasPrefix(err.Error(), "reading kinds: ") {
+		t.Fatalf("short vector: error = %v, want one naming the vector", err)
 	}
 }

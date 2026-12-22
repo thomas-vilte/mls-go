@@ -10,6 +10,7 @@ import (
 	"github.com/thomas-vilte/mls-go/credentials"
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/framing"
+	"github.com/thomas-vilte/mls-go/internal/options"
 	"github.com/thomas-vilte/mls-go/internal/tls"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
@@ -70,11 +71,7 @@ func ExternalCommitWithOptions(
 	opts ...JoinOption,
 ) (*Group, *StagedCommit, error) {
 	cfg := &joinConfig{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(cfg)
-		}
-	}
+	options.Apply(cfg, opts)
 	if cfg.resolver != nil || cfg.equivalent != nil || cfg.ratchetTree != nil {
 		return nil, nil, errJoinOptionNotForExternalCommit
 	}

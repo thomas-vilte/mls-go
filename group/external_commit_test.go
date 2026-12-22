@@ -8,7 +8,6 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"math/big"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1084,13 +1083,18 @@ func TestReceivedExternalCommitPassesTheRemovedAndJoinerCredentials(t *testing.T
 	if err := aliceGroup.ProcessReceivedCommit(staged.authenticatedContent, treesync.LeafIndex(0), aliceGroup.myLeafEncryptionKey); err != nil {
 		t.Fatalf("resync accepted by the policy: %v", err)
 	}
-	if reflect.DeepEqual(bob.kp.LeafNode.Credential, renewed.kp.LeafNode.Credential) {
+	if sameCredentialBytes(bob.kp.LeafNode.Credential, renewed.kp.LeafNode.Credential) {
 		t.Fatal("test setup: the renewed certificate equals bob's")
 	}
-	if !reflect.DeepEqual(gotRemoved, bob.kp.LeafNode.Credential) {
+	if !sameCredentialBytes(gotRemoved, bob.kp.LeafNode.Credential) {
 		t.Error("the first credential is not the one of bob's leaf")
 	}
-	if !reflect.DeepEqual(gotJoiner, renewed.kp.LeafNode.Credential) {
+	if !sameCredentialBytes(gotJoiner, renewed.kp.LeafNode.Credential) {
 		t.Error("the second credential is not the joiner's")
 	}
+}
+
+// sameCredentialBytes reports whether a and b are both set and encode the same credential.
+func sameCredentialBytes(a, b *credentials.Credential) bool {
+	return a != nil && b != nil && bytes.Equal(a.Marshal(), b.Marshal())
 }
