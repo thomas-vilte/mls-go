@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
+	"github.com/thomas-vilte/mls-go/credentials"
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/group"
 	filestore "github.com/thomas-vilte/mls-go/storage/file"
@@ -448,6 +450,71 @@ func TestConfirmPendingCommitAfterRemovalDoesNotRestoreState(t *testing.T) {
 			case <-closed:
 			case <-time.After(5 * time.Second):
 				t.Fatal("Close blocked on a pending commit handle that was released after removal")
+			}
+		})
+	}
+}
+
+// errExpelled is another error in the chain that removedErrorValidator returns.
+var errExpelled = errors.New("test: carol was expelled")
+
+// removedErrorValidator refuses the identity "carol" with an error that wraps ErrRemovedFromGroup.
+type removedErrorValidator struct{}
+
+func (removedErrorValidator) ValidateCredential(_ context.Context, cred *credentials.Credential) error {
+	if string(cred.Identity) == "carol" {
+		return fmt.Errorf("%w: %w", errExpelled, ErrRemovedFromGroup)
+	}
+	return nil
+}
+
+// TestValidatorErrorIsNotARemoval checks that bob keeps his group when his validator refuses a credential with an
+// error that wraps ErrRemovedFromGroup, in a commit or in a proposal.
+func TestValidatorErrorIsNotARemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		proposal bool
+		process  func(*Client, context.Context, []byte, []byte) error
+	}{
+		{"commit/ProcessCommit", false, (*Client).ProcessCommit},
+		{"commit/ProcessPublicMessage", false, (*Client).ProcessPublicMessage},
+		{"proposal/ProcessPublicMessage", true, (*Client).ProcessPublicMessage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			alice, bob, gid := newTwoMemberClientGroup(t, memorystore.NewStore(), CacheNone, WithCredentialValidator(removedErrorValidator{}))
+			carol, err := NewClient([]byte("carol"), ciphersuite.MLS128DHKEMX25519)
+			if err != nil {
+				t.Fatalf("NewClient(carol): %v", err)
+			}
+			t.Cleanup(func() { _ = carol.Close() })
+			kp, err := carol.FreshKeyPackageBytes(ctx)
+			if err != nil {
+				t.Fatalf("FreshKeyPackageBytes: %v", err)
+			}
+			var msg []byte
+			if tc.proposal {
+				msg, err = alice.ProposeAddMember(ctx, gid, kp)
+			} else {
+				msg, _, err = alice.InviteMember(ctx, gid, kp)
+			}
+			if err != nil {
+				t.Fatalf("adding carol: %v", err)
+			}
+			epoch, err := bob.Epoch(ctx, gid)
+			if err != nil {
+				t.Fatalf("Epoch: %v", err)
+			}
+
+			err = tc.process(bob, ctx, gid, msg)
+			if !errors.Is(err, errExpelled) {
+				t.Fatalf("err = %v, want the validator's error", err)
+			}
+			if errors.Is(err, ErrRemovedFromGroup) {
+				t.Errorf("err = %v matches ErrRemovedFromGroup, but bob was not removed", err)
+			}
+			if got, err := bob.Epoch(ctx, gid); err != nil || got != epoch {
+				t.Fatalf("bob's group after the refused message: epoch %d, err %v; want epoch %d", got, err, epoch)
 			}
 		})
 	}

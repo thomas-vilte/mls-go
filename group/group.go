@@ -1702,10 +1702,42 @@ func (g *Group) ProcessReceivedCommitWithContext(
 	senderLeafIdx treesync.LeafIndex,
 	myHpkePrivKeyBytes []byte,
 ) error {
-	return g.atomicCommit(func() error {
+	return removalError(g.atomicCommit(func() error {
 		return g.processReceivedCommit(ctx, ac, senderLeafIdx, myHpkePrivKeyBytes)
-	})
+	}))
 }
+
+// errOwnLeafRemoved is how processReceivedCommit reports that the commit removes this member. It is not
+// exported, so no callback of the application can return it.
+var errOwnLeafRemoved = errors.New("group: own leaf removed by commit")
+
+// removalError returns the error of processing a received message so that it matches ErrRemovedFromGroup only
+// if this member was removed. The caller deletes its group state on that error, and an application callback,
+// such as a CredentialValidator or a PSKStore, can return an error that wraps it for another reason.
+func removalError(err error) error {
+	// Compared with ==, because errors.Is would ask the Is method of a callback's error.
+	if err == errOwnLeafRemoved { //nolint:errorlint // see above
+		return ErrRemovedFromGroup
+	}
+	if errors.Is(err, ErrRemovedFromGroup) {
+		return notRemovedError{err}
+	}
+	return err
+}
+
+// notRemovedError is an error that wraps ErrRemovedFromGroup although this member was not removed. It matches
+// everything the wrapped error matches except ErrRemovedFromGroup, so it has no Unwrap method.
+type notRemovedError struct{ err error }
+
+func (e notRemovedError) Error() string { return e.err.Error() }
+
+// Is implements the interface errors.Is uses.
+func (e notRemovedError) Is(target error) bool {
+	return target != ErrRemovedFromGroup && errors.Is(e.err, target) //nolint:errorlint // the sentinel itself
+}
+
+// As implements the interface errors.As uses.
+func (e notRemovedError) As(target any) bool { return errors.As(e.err, target) }
 
 // validateExternalCommitLeafCapabilities applies the group compatibility checks to a structurally
 // valid joiner's leaf (RFC 9420 §7.3, §12.4.3.2). The tree includes the joiner at joinerIdx.
@@ -2000,7 +2032,7 @@ func (g *Group) processReceivedCommit(
 		rootPathSecret, err = g.decryptPathSecret(provTree, senderLeafIdx, commit.Path, decryptKey, provGCBytes, excluded, pathPrivKeys)
 		if err != nil {
 			if errors.Is(err, ErrOwnLeafNotFound) && commitRemovesLeaf(proposals, g.ownLeafIndex) {
-				return ErrRemovedFromGroup
+				return errOwnLeafRemoved
 			}
 			return fmt.Errorf("decrypting path secret (external): %w", err)
 		}
@@ -2067,7 +2099,7 @@ func (g *Group) processReceivedCommit(
 			// The commit was fully validated up to here. If its path cannot be decrypted because our
 			// leaf is gone and the commit removes it, the member was removed.
 			if errors.Is(err, ErrOwnLeafNotFound) && commitRemovesLeaf(proposals, g.ownLeafIndex) {
-				return ErrRemovedFromGroup
+				return errOwnLeafRemoved
 			}
 			return fmt.Errorf("decrypting path secret: %w", err)
 		}
@@ -3195,7 +3227,7 @@ func (g *Group) ProcessPublicMessageWithContext(ctx context.Context, pm *framing
 			GroupContext: g.groupContext.Marshal(),
 		}
 		// Use shared function to process the proposal
-		return g.processProposalContent(ctx, ac, sender)
+		return removalError(g.processProposalContent(ctx, ac, sender))
 	case framing.ContentTypeCommit:
 		ac := &framing.AuthenticatedContent{
 			WireFormat:   framing.WireFormatPublicMessage,
@@ -3243,7 +3275,7 @@ func (g *Group) ProcessPrivateMessageWithContext(ctx context.Context, pm *framin
 	// process according to content type
 	switch ac.Content.ContentType() {
 	case framing.ContentTypeProposal:
-		return g.processProposalContent(ctx, ac, LeafNodeIndex(senderLeafIdx))
+		return removalError(g.processProposalContent(ctx, ac, LeafNodeIndex(senderLeafIdx)))
 	case framing.ContentTypeCommit:
 		return g.ProcessReceivedCommitWithContext(ctx, ac, senderLeafIdx, g.myLeafEncryptionKey)
 	default:
