@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -820,5 +821,62 @@ func TestGroupFromReInitKeepsCredentialValidator(t *testing.T) {
 	_, rejected, _ := newPolicyMember(t, rejectedIdentity)
 	if _, err := g.AddMember(rejected); !errors.Is(err, errNotAdmitted) {
 		t.Fatalf("AddMember error = %v, want errNotAdmitted", err)
+	}
+}
+
+// refusalError is a typed error that a validator returns.
+type refusalError struct{ identity string }
+
+func (e *refusalError) Error() string { return "refused " + e.identity }
+
+// removedErrorPolicy refuses the rejected identity with an error that also wraps ErrRemovedFromGroup.
+type removedErrorPolicy struct{}
+
+func (removedErrorPolicy) ValidateCredential(_ context.Context, cred *credentials.Credential) error {
+	if string(cred.Identity) == rejectedIdentity {
+		return fmt.Errorf("%w: %w: %w", errNotAdmitted, &refusalError{rejectedIdentity}, ErrRemovedFromGroup)
+	}
+	return nil
+}
+
+// TestValidatorErrorDoesNotMatchRemoval checks that the error of a validator that wraps ErrRemovedFromGroup does not
+// match it when a received commit is refused, but still matches the rest of what it wraps, and that a commit that
+// removes the member does return ErrRemovedFromGroup.
+func TestValidatorErrorDoesNotMatchRemoval(t *testing.T) {
+	alice, aliceSig := newPolicyCreator(t)
+	bob, _ := addPolicyMemberAndJoin(t, alice, aliceSig, "bob")
+	bob.SetCredentialValidator(removedErrorPolicy{})
+
+	_, kp, _ := newPolicyMember(t, rejectedIdentity)
+	if _, err := alice.AddMember(kp); err != nil {
+		t.Fatalf("AddMember: %v", err)
+	}
+	sc, err := alice.Commit(aliceSig, aliceSig.PublicKey(), nil)
+	if err != nil {
+		t.Fatalf("Commit(add): %v", err)
+	}
+	err = bob.ProcessReceivedCommit(sc.AuthenticatedContent(), 0, bob.MyLeafEncryptionKey())
+	if !errors.Is(err, errNotAdmitted) || errors.Is(err, ErrRemovedFromGroup) {
+		t.Fatalf("refused Add: err = %v, want errNotAdmitted and not ErrRemovedFromGroup", err)
+	}
+	if refusal, ok := errors.AsType[*refusalError](err); !ok || refusal.identity != rejectedIdentity {
+		t.Fatalf("refused Add: err = %v, want it to wrap *refusalError", err)
+	}
+	if !strings.Contains(err.Error(), "refused "+rejectedIdentity) {
+		t.Fatalf("refused Add: err = %q, want the text of the validator's error", err)
+	}
+
+	if err := alice.DiscardPendingCommit(); err != nil {
+		t.Fatalf("DiscardPendingCommit: %v", err)
+	}
+	alice.Proposals().Clear()
+	if _, err := alice.RemoveMember(bob.OwnLeafIndex()); err != nil {
+		t.Fatalf("RemoveMember: %v", err)
+	}
+	if sc, err = alice.Commit(aliceSig, aliceSig.PublicKey(), nil); err != nil {
+		t.Fatalf("Commit(remove): %v", err)
+	}
+	if err := bob.ProcessReceivedCommit(sc.AuthenticatedContent(), 0, bob.MyLeafEncryptionKey()); !errors.Is(err, ErrRemovedFromGroup) {
+		t.Fatalf("removal of bob: err = %v, want ErrRemovedFromGroup", err)
 	}
 }
