@@ -12,6 +12,7 @@ import (
 	mlsext "github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/schedule"
+	"github.com/thomas-vilte/mls-go/treesync"
 )
 
 func makeReInitProposal(groupID []byte) *ReInitProposal {
@@ -503,9 +504,10 @@ func TestNewGroupFromReInit_SamePSKDistinctEpochSecrets(t *testing.T) {
 	}
 }
 
-// TestNewGroupFromReInit_JoinFromWelcome checks that the successor group still admits a joiner through the
-// same Commit + Welcome path that the interop ReInitWelcome handler uses.
-func TestNewGroupFromReInit_JoinFromWelcome(t *testing.T) {
+// newReInitPair returns the group that alice creates with NewGroupFromReInit and the one bob joins from her
+// Welcome, both at epoch 1.
+func newReInitPair(t *testing.T) (alice, bob *Group, bobPriv *keypackages.KeyPackagePrivateKeys) {
+	t.Helper()
 	reInit := makeReInitProposal([]byte("gid-reinit-join"))
 	resumption, err := ciphersuite.NewSecretRandomCS(reInit.CipherSuite)
 	if err != nil {
@@ -514,7 +516,7 @@ func TestNewGroupFromReInit_JoinFromWelcome(t *testing.T) {
 	aliceKP, alicePriv := makeSingleKP(t)
 	bobKP, bobPriv := makeSingleKP(t)
 
-	alice, err := NewGroupFromReInit(reInit, resumption, []byte("old-group-id"), 1, aliceKP, alicePriv)
+	alice, err = NewGroupFromReInit(reInit, resumption, []byte("old-group-id"), 1, aliceKP, alicePriv)
 	if err != nil {
 		t.Fatalf("NewGroupFromReInit: %v", err)
 	}
@@ -546,17 +548,67 @@ func TestNewGroupFromReInit_JoinFromWelcome(t *testing.T) {
 
 	psks := map[string][]byte{ResumptionPskCacheKey([]byte("old-group-id"), 1): resumption.AsSlice()}
 	rc := &ResumptionContext{Epoch: 1, ReInit: reInit, Members: []*credentials.Credential{aliceKP.LeafNode.Credential}}
-	bob, err := JoinFromWelcomeWithOptions(context.Background(), welcome, bobKP, bobPriv, psks,
+	bob, err = JoinFromWelcomeWithOptions(context.Background(), welcome, bobKP, bobPriv, psks,
 		WithResumptionContext(func(_ []byte, _ uint64, _ schedule.ResumptionPSKUsage) (*ResumptionContext, error) {
 			return rc, nil
 		}))
 	if err != nil {
 		t.Fatalf("JoinFromWelcomeWithOptions: %v", err)
 	}
+	return alice, bob, bobPriv
+}
+
+// TestNewGroupFromReInit_JoinFromWelcome checks that the successor group still admits a joiner through the
+// same Commit + Welcome path that the interop ReInitWelcome handler uses.
+func TestNewGroupFromReInit_JoinFromWelcome(t *testing.T) {
+	alice, bob, _ := newReInitPair(t)
 	if bob.epoch.AsUint64() != 1 {
 		t.Fatalf("joiner epoch = %d, want 1", bob.epoch.AsUint64())
 	}
 	if !bytes.Equal(bob.EpochAuthenticator(), alice.EpochAuthenticator()) {
 		t.Fatal("joiner and creator derived different epoch authenticators")
+	}
+}
+
+// TestReInitCreatorProcessesLaterCommit checks that the member that creates the group with NewGroupFromReInit
+// can process a commit from another member: the path secret is encrypted to the key of its KeyPackage leaf, so
+// the group has to keep that private key.
+func TestReInitCreatorProcessesLaterCommit(t *testing.T) {
+	alice, bob, bobPriv := newReInitPair(t)
+	// The key has to survive saving and loading the group.
+	data, err := alice.MarshalState()
+	if err != nil {
+		t.Fatalf("MarshalState: %v", err)
+	}
+	if alice, err = UnmarshalGroupState(data); err != nil {
+		t.Fatalf("UnmarshalGroupState: %v", err)
+	}
+	bobSig := ciphersuite.NewSignaturePrivateKey(bobPriv.SignatureKey)
+	staged, err := bob.Commit(bobSig, bobSig.PublicKey(), nil)
+	if err != nil {
+		t.Fatalf("bob.Commit: %v", err)
+	}
+	if staged.commit.Path == nil {
+		t.Fatal("setup: bob's commit has no path")
+	}
+	if err := alice.ProcessReceivedCommit(staged.AuthenticatedContent(), treesync.LeafIndex(bob.ownLeafIndex), alice.MyLeafEncryptionKey()); err != nil {
+		t.Fatalf("alice processing bob's commit: %v", err)
+	}
+	if err := bob.MergeCommit(staged); err != nil {
+		t.Fatalf("bob.MergeCommit: %v", err)
+	}
+	if !bytes.Equal(alice.EpochAuthenticator(), bob.EpochAuthenticator()) {
+		t.Fatal("alice and bob derived different epoch authenticators")
+	}
+}
+
+// TestNewGroupFromReInitRejectsOtherPrivateKeys checks that private keys of another KeyPackage are refused: the
+// group could not decrypt with them and its saved state would not load.
+func TestNewGroupFromReInitRejectsOtherPrivateKeys(t *testing.T) {
+	kp, _ := makeSingleKP(t)
+	_, otherPriv := makeSingleKP(t)
+	secret := ciphersuite.NewSecret(bytes.Repeat([]byte{0x11}, 32))
+	if _, err := NewGroupFromReInit(makeReInitProposal([]byte("gid")), secret, []byte("old-group-id"), 0, kp, otherPriv); err == nil {
+		t.Fatal("NewGroupFromReInit accepted the private keys of another key package")
 	}
 }
