@@ -1650,10 +1650,11 @@ func (g *Group) applyProposalToTree(proposal *Proposal, tree *treesync.RatchetTr
 	return nil
 }
 
-// ProcessCommit processes a received commit.
+// ProcessCommit applies a commit staged by this group or by another member's Group in the same process, as
+// MergeCommit does. A commit received from the network goes through ProcessReceivedCommit.
 // RFC 9420 §12.4.2
 func (g *Group) ProcessCommit(stagedCommit *StagedCommit) error {
-	if stagedCommit.authenticatedContent == nil {
+	if stagedCommit == nil || stagedCommit.authenticatedContent == nil {
 		return ErrMissingAuthenticatedContent
 	}
 	return g.MergeCommit(stagedCommit)
@@ -1775,7 +1776,7 @@ func (g *Group) processReceivedCommit(
 		}
 		pubKey := ciphersuite.NewMLSSignaturePublicKey(rawKey, g.cipherSuite.SignatureScheme())
 		if err := ciphersuite.VerifyWithLabel(pubKey, "FramedContentTBS", ac.MarshalTBS(), ac.Auth.Signature); err != nil {
-			return fmt.Errorf("commit signature verification failed: %w", err)
+			return &ErrInvalidSignature{Context: "commit", Err: err}
 		}
 	case framing.SenderTypeNewMemberCommit:
 		// RFC §12.4.3.2: external committer's key is in the UpdatePath LeafNode.
@@ -1788,7 +1789,7 @@ func (g *Group) processReceivedCommit(
 		}
 		pubKey := ciphersuite.NewMLSSignaturePublicKey(rawKey, g.cipherSuite.SignatureScheme())
 		if err := ciphersuite.VerifyWithLabel(pubKey, "FramedContentTBS", ac.MarshalTBS(), ac.Auth.Signature); err != nil {
-			return fmt.Errorf("external commit signature verification failed: %w", err)
+			return &ErrInvalidSignature{Context: "external commit", Err: err}
 		}
 
 	default:
@@ -2471,9 +2472,13 @@ func cloneTreeForCommit(t *treesync.RatchetTree) *treesync.RatchetTree {
 	return c
 }
 
-// MergeCommit applies a received or locally-generated commit to the group state.
+// MergeCommit applies a staged commit to the group state.
 //
 // RFC 9420 §12.4.2
+//
+// The commit is normally the one this group staged with Commit. A commit staged by another member's Group is
+// processed as a received one: it goes through every check of ProcessReceivedCommit, the CredentialValidator
+// included, and the group derives its own secrets from it.
 //
 // A rejected commit, for example one with an invalid confirmation_tag, leaves the group unchanged.
 //
@@ -2483,9 +2488,37 @@ func (g *Group) MergeCommit(stagedCommit *StagedCommit) error {
 	if stagedCommit != nil && stagedCommit.discarded {
 		return fmt.Errorf("staged commit was discarded: %w", ErrNoPendingCommit)
 	}
+	// Commit already checked what this group staged. Anything else was only checked by whoever staged it.
+	if stagedCommit == nil || stagedCommit != g.pendingCommit {
+		return g.processForeignStagedCommit(stagedCommit)
+	}
 	return g.atomicCommit(func() error {
 		return g.mergeCommit(stagedCommit)
 	})
+}
+
+// processForeignStagedCommit applies a commit that this group did not stage. Only its authenticated content is
+// used: the secrets and the decoded proposals of a StagedCommit are those of the group that staged it.
+func (g *Group) processForeignStagedCommit(stagedCommit *StagedCommit) error {
+	if stagedCommit == nil || stagedCommit.authenticatedContent == nil {
+		return ErrMissingAuthenticatedContent
+	}
+	if g.state != StatePendingCommit && g.state != StateOperational {
+		return fmt.Errorf("group not in valid state for commit: %w", ErrInvalidGroupState)
+	}
+	ac := *stagedCommit.authenticatedContent
+	if err := g.checkContentGroupAndEpoch(&ac.Content); err != nil {
+		return err
+	}
+	// The own member staged it on another instance of the group, for example before the state was saved and
+	// loaded. The private keys of its path are not in this one.
+	if ac.Content.Sender.Type == framing.SenderTypeMember && LeafNodeIndex(ac.Content.Sender.LeafIndex) == g.ownLeafIndex &&
+		stagedCommit.commit != nil && stagedCommit.commit.Path != nil {
+		return fmt.Errorf("commit of the own member was not staged by this group instance: %w", ErrNoPendingCommit)
+	}
+	// The signature has to be verified over the GroupContext of this group (RFC 9420 §6.1).
+	ac.GroupContext = g.groupContext.Marshal()
+	return g.ProcessReceivedCommit(&ac, treesync.LeafIndex(ac.Content.Sender.LeafIndex), g.myLeafEncryptionKey)
 }
 
 // mergeCommit is MergeCommit without the rollback. It changes g in place and must only be called
@@ -3745,6 +3778,23 @@ func NewGroupFromReInit(
 	group.secretTree, err = secrettree.NewTree(epochSecrets.EncryptionSecret, ratchetTree.NumLeaves, cs)
 	if err != nil {
 		return nil, fmt.Errorf("initializing secret tree: %w", err)
+	}
+	// The next commits encrypt their path secret to the creator's leaf (RFC 9420 §7.6), so its private key is
+	// kept, as NewGroup does.
+	encKeyBytes, err := myPriv.EncryptionKeyBytes()
+	if err != nil {
+		return nil, fmt.Errorf("reading leaf encryption key: %w", err)
+	}
+	if encKeyBytes != nil {
+		curve := cs.Curve()
+		if curve == nil {
+			return nil, fmt.Errorf("cipher suite %d: %w", cs, ciphersuite.ErrUnsupportedSuite)
+		}
+		priv, err := curve.NewPrivateKey(encKeyBytes)
+		if err != nil || !bytes.Equal(priv.PublicKey().Bytes(), leafData.EncryptionKey) {
+			return nil, fmt.Errorf("the private keys do not match the encryption key of the key package")
+		}
+		group.setMyLeafEncryptionKey(encKeyBytes)
 	}
 	group.members[NewLeafNodeIndex(0)] = &Member{
 		LeafIndex:  NewLeafNodeIndex(0),

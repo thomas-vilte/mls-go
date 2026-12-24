@@ -359,7 +359,7 @@ func (sc *StagedCommit) JoinerSecret() *ciphersuite.Secret {
 }
 
 // RootPathSecret returns a copy of the commit secret (all zeros for a commit without a path), or nil once the
-// commit has been merged or discarded.
+// group that staged the commit has merged or discarded it.
 func (sc *StagedCommit) RootPathSecret() *ciphersuite.Secret {
 	if sc == nil || sc.rootPathSecret == nil {
 		return nil

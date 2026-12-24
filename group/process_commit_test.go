@@ -14,6 +14,7 @@ import (
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/credentials"
+	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/keypackages"
 	"github.com/thomas-vilte/mls-go/treesync"
 )
@@ -336,27 +337,195 @@ func TestProcessCommit_CorruptedUpdatePath(t *testing.T) {
 		t.Fatalf("Commit: %v", err)
 	}
 
-	// Corrupt the UpdatePath if it exists
-	if stagedCommit.commit.Path != nil && len(stagedCommit.commit.Path.Nodes) > 0 {
-		// Save original
-		original := make([]byte, len(stagedCommit.commit.Path.Nodes[0].EncryptionKey))
-		copy(original, stagedCommit.commit.Path.Nodes[0].EncryptionKey)
+	if stagedCommit.commit.Path == nil || len(stagedCommit.commit.Path.Nodes) == 0 {
+		t.Fatal("setup: the commit has no UpdatePath nodes to corrupt")
+	}
+	// The receiver reads the serialized commit, so the key of the first path node is corrupted there.
+	data, ok := stagedCommit.authenticatedContent.Content.CommitData()
+	if !ok {
+		t.Fatal("setup: the staged content is not a commit")
+	}
+	corrupted := bytes.Clone(data)
+	at := bytes.Index(corrupted, stagedCommit.commit.Path.Nodes[0].EncryptionKey)
+	if at < 0 {
+		t.Fatal("setup: path node key not found in the serialized commit")
+	}
+	corrupted[at+1] ^= 0xFF
+	stagedCommit.authenticatedContent.Content.Body = framing.CommitBody{Data: corrupted}
 
-		// Corrupt a byte
-		stagedCommit.commit.Path.Nodes[0].EncryptionKey[0] ^= 0xFF
+	epochBefore := bobGroup.Epoch().AsUint64()
+	if err := bobGroup.ProcessCommit(stagedCommit); !errors.Is(err, ciphersuite.ErrInvalidSignature) {
+		t.Fatalf("ProcessCommit(corrupted UpdatePath) = %v, want ErrInvalidSignature", err)
+	} else if _, ok := errors.AsType[*ErrInvalidSignature](err); !ok {
+		t.Fatalf("ProcessCommit(corrupted UpdatePath) = %T, want it to wrap *ErrInvalidSignature", err)
+	}
+	if got := bobGroup.Epoch().AsUint64(); got != epochBefore {
+		t.Fatalf("refused commit changed the epoch: %d -> %d", epochBefore, got)
+	}
+}
 
-		// Bob tries to process
-		err = bobGroup.ProcessCommit(stagedCommit)
-		if err != nil {
-			t.Logf("ProcessCommit correctly detected corrupted UpdatePath: %v", err)
-		} else {
-			t.Error("ProcessCommit should fail with corrupted UpdatePath")
+// stagedCommitMethods are the two methods that apply a StagedCommit.
+var stagedCommitMethods = []struct {
+	name  string
+	apply func(*Group, *StagedCommit) error
+}{
+	{"ProcessCommit", (*Group).ProcessCommit},
+	{"MergeCommit", (*Group).MergeCommit},
+}
+
+// TestForeignStagedCommitGoesThroughCredentialValidator checks that a commit staged by another member's Group is
+// validated as a received one: a credential the receiver's validator refuses, in an Add, in the UpdatePath or in
+// an external commit, is refused and leaves the group unchanged.
+func TestForeignStagedCommitGoesThroughCredentialValidator(t *testing.T) {
+	for _, m := range stagedCommitMethods {
+		for _, kind := range []string{"add", "update path", "external commit"} {
+			for _, identity := range []string{"carol", rejectedIdentity} {
+				t.Run(m.name+"/"+kind+"/"+identity, func(t *testing.T) {
+					// This policy accepts any successor, so only ValidateCredential decides.
+					policy, _, _ := newSuccessorPolicy(true)
+					alice, aliceSig := newPolicyCreator(t, WithCredentialValidator(policy))
+					bob, bobSig := addPolicyMemberAndJoin(t, alice, aliceSig, "bob")
+					var sc *StagedCommit
+					var err error
+					switch kind {
+					case "add":
+						_, kp, _ := newPolicyMember(t, identity)
+						if _, err = bob.AddMember(kp); err != nil {
+							t.Fatalf("AddMember: %v", err)
+						}
+						sc, err = bob.Commit(bobSig, bobSig.PublicKey(), nil)
+					case "update path":
+						setOwnLeafCredential(t, bob, credentials.NewBasicCredential([]byte(identity)))
+						sc, err = bob.Commit(bobSig, bobSig.PublicKey(), nil)
+					case "external commit":
+						sc = externalStagedCommit(t, bob, bobSig, identity)
+					}
+					if err != nil {
+						t.Fatalf("Commit: %v", err)
+					}
+
+					epochBefore, membersBefore := alice.Epoch().AsUint64(), alice.MemberCount()
+					err = m.apply(alice, sc)
+					if identity != rejectedIdentity {
+						if err != nil {
+							t.Fatalf("accepted credential: %v", err)
+						}
+						if got := alice.Epoch().AsUint64(); got != epochBefore+1 {
+							t.Fatalf("epoch = %d, want %d", got, epochBefore+1)
+						}
+						return
+					}
+					if !errors.Is(err, errNotAdmitted) {
+						t.Fatalf("refused credential: err = %v, want errNotAdmitted", err)
+					}
+					if alice.Epoch().AsUint64() != epochBefore || alice.MemberCount() != membersBefore {
+						t.Fatalf("refused commit changed the group: epoch %d -> %d, members %d -> %d",
+							epochBefore, alice.Epoch().AsUint64(), membersBefore, alice.MemberCount())
+					}
+				})
+			}
 		}
+	}
+}
 
-		// Restore for cleanup
-		copy(stagedCommit.commit.Path.Nodes[0].EncryptionKey, original)
-	} else {
-		t.Skip("Commit has no UpdatePath nodes to corrupt")
+// externalStagedCommit returns the external commit with which a new member called identity joins g.
+func externalStagedCommit(t *testing.T, g *Group, sig *ciphersuite.SignaturePrivateKey, identity string) *StagedCommit {
+	t.Helper()
+	info, err := g.GetGroupInfo(sig)
+	if err != nil {
+		t.Fatalf("GetGroupInfo: %v", err)
+	}
+	cred, _, priv := newPolicyMember(t, identity)
+	joinerSig := ciphersuite.NewSignaturePrivateKey(priv.SignatureKey)
+	_, sc, err := ExternalCommit(info, g.CipherSuite(), joinerSig, joinerSig.PublicKey(), nil, cred)
+	if err != nil {
+		t.Fatalf("ExternalCommit: %v", err)
+	}
+	return sc
+}
+
+// TestForeignStagedCommitKeepsBothGroupsUsable checks that applying a commit staged by another Group, before or
+// after the committer merges it, does not take the committer's keys: both groups agree on the epoch and each can
+// process a later commit of the other.
+func TestForeignStagedCommitKeepsBothGroupsUsable(t *testing.T) {
+	for _, m := range stagedCommitMethods {
+		for _, receiverFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/receiverFirst=%t", m.name, receiverFirst), func(t *testing.T) {
+				alice, aliceSig := newPolicyCreator(t)
+				bob, bobSig := addPolicyMemberAndJoin(t, alice, aliceSig, "bob")
+				groups := []*Group{alice, bob}
+				sigs := []*ciphersuite.SignaturePrivateKey{aliceSig, bobSig}
+				for i := range 4 {
+					committer, receiver := groups[i%2], groups[(i+1)%2]
+					sc, err := committer.Commit(sigs[i%2], sigs[i%2].PublicKey(), nil)
+					if err != nil {
+						t.Fatalf("commit %d: Commit: %v", i, err)
+					}
+					first, second := receiver, committer
+					if !receiverFirst {
+						first, second = committer, receiver
+					}
+					if err := m.apply(first, sc); err != nil {
+						t.Fatalf("commit %d, first group: %v", i, err)
+					}
+					if err := m.apply(second, sc); err != nil {
+						t.Fatalf("commit %d, second group: %v", i, err)
+					}
+					// A group erases the secrets of the epoch it leaves, so each needs its own copy.
+					if alice.epochSecrets == bob.epochSecrets {
+						t.Fatalf("commit %d: the groups share the secrets of the new epoch", i)
+					}
+					if !bytes.Equal(alice.EpochAuthenticator(), bob.EpochAuthenticator()) {
+						t.Fatalf("commit %d: the groups derived different epoch authenticators", i)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestStagedCommitWithoutContentIsRefused checks that a nil StagedCommit, or one without authenticated content,
+// is an error and not a panic.
+func TestStagedCommitWithoutContentIsRefused(t *testing.T) {
+	alice, _ := newPolicyCreator(t)
+	for _, m := range stagedCommitMethods {
+		for _, sc := range []*StagedCommit{nil, {}} {
+			if err := m.apply(alice, sc); !errors.Is(err, ErrMissingAuthenticatedContent) {
+				t.Errorf("%s(%v) = %v, want ErrMissingAuthenticatedContent", m.name, sc, err)
+			}
+		}
+	}
+}
+
+// TestStagedCommitOnReloadedGroup checks a commit that the same member staged on another instance of the group:
+// the loaded group does not have its private keys, so a commit with a path is refused and nothing changes.
+func TestStagedCommitOnReloadedGroup(t *testing.T) {
+	alice, aliceSig := newPolicyCreator(t)
+	addPolicyMemberAndJoin(t, alice, aliceSig, "bob")
+	data, err := alice.MarshalState()
+	if err != nil {
+		t.Fatalf("MarshalState: %v", err)
+	}
+	reloaded, err := UnmarshalGroupState(data)
+	if err != nil {
+		t.Fatalf("UnmarshalGroupState: %v", err)
+	}
+	sc, err := alice.Commit(aliceSig, aliceSig.PublicKey(), nil)
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	before := reloaded.Epoch().AsUint64()
+	if err := reloaded.MergeCommit(sc); !errors.Is(err, ErrNoPendingCommit) {
+		t.Fatalf("MergeCommit on the reloaded group = %v, want ErrNoPendingCommit", err)
+	}
+	if err := alice.MergeCommit(sc); err != nil {
+		t.Fatalf("MergeCommit on the group that staged it: %v", err)
+	}
+	if _, ok := errors.AsType[*ErrEpochMismatch](alice.MergeCommit(sc)); !ok {
+		t.Fatal("merging the same commit twice did not return *ErrEpochMismatch")
+	}
+	if got := reloaded.Epoch().AsUint64(); got != before {
+		t.Fatalf("refused commit changed the epoch: %d -> %d", before, got)
 	}
 }
 
