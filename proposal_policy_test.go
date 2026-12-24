@@ -3,13 +3,16 @@ package mls
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
+	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/group"
+	"github.com/thomas-vilte/mls-go/schedule"
 )
 
 // identityBlockingPolicy is an application ProposalPolicy that blocks every Add of one identity.
@@ -266,4 +269,94 @@ func TestClientPublicCommitProposalReview(t *testing.T) {
 				epochBefore, epochAfter, members, epochBefore+1)
 		}
 	})
+}
+
+// forgeCommitSignature returns the public commit with its signature corrupted. For a member's commit the
+// membership tag is computed again with the key of g, as another member could do, so that it is the
+// signature, and not the tag, that gives the commit away.
+func forgeCommitSignature(t *testing.T, g *group.Group, commit []byte) []byte {
+	t.Helper()
+	msg, err := framing.UnmarshalMLSMessage(commit)
+	if err != nil {
+		t.Fatalf("UnmarshalMLSMessage: %v", err)
+	}
+	pm, ok := msg.AsPublic()
+	if !ok {
+		t.Fatal("setup: the commit is not a PublicMessage")
+	}
+	sig := bytes.Clone(pm.Auth.Signature.AsSlice())
+	sig[len(sig)-1] ^= 0x01
+	forged := &framing.PublicMessage{Content: pm.Content, Auth: pm.Auth}
+	forged.Auth.Signature = ciphersuite.NewSignature(sig)
+	if pm.Content.Sender.Type == framing.SenderTypeMember {
+		ac := &framing.AuthenticatedContent{
+			WireFormat:   framing.WireFormatPublicMessage,
+			Content:      forged.Content,
+			Auth:         forged.Auth,
+			GroupContext: g.GroupContext().Marshal(),
+		}
+		key := g.EpochSecrets().MembershipKey
+		tbm := append(ac.MarshalTBS(), forged.Auth.Marshal(framing.ContentTypeCommit)...)
+		forged.MembershipTag = schedule.ComputeMembershipTag(g.CipherSuite(), key.AsSlice(), tbm)
+		if err := forged.VerifyMembershipTagWithContext(g.CipherSuite(), key, ac.GroupContext); err != nil {
+			t.Fatalf("setup: the forged commit fails the membership check: %v", err)
+		}
+	}
+	return framing.NewMLSMessagePublic(forged).Marshal()
+}
+
+// TestProposalPolicyOnlySeesVerifiedCommits checks that neither ProcessCommit nor ProcessPublicMessage calls the
+// ProposalPolicy for a commit whose signature is wrong, from a member or from an external joiner, and that the
+// policy does see the same commit when it is valid.
+func TestProposalPolicyOnlySeesVerifiedCommits(t *testing.T) {
+	for _, entry := range []struct {
+		name    string
+		process func(*Client, context.Context, []byte, []byte) error
+	}{
+		{"ProcessCommit", (*Client).ProcessCommit},
+		{"ProcessPublicMessage", (*Client).ProcessPublicMessage},
+	} {
+		for _, sender := range []string{"member", "external joiner"} {
+			t.Run(entry.name+"/"+sender, func(t *testing.T) {
+				ctx := t.Context()
+				calls := 0
+				alice, bob, groupID := newCommitPolicyTestPair(t, WithProposalPolicy(countingProposalPolicy{calls: &calls}))
+				carol := newCommitPolicyTestClient(t, "carol")
+				var commit []byte
+				if sender == "member" {
+					commit = newInlineAddCommit(t, bob, groupID, carol)
+				} else {
+					info, err := bob.GroupInfo(ctx, groupID)
+					if err != nil {
+						t.Fatalf("GroupInfo: %v", err)
+					}
+					if _, commit, err = carol.ExternalJoin(ctx, info); err != nil {
+						t.Fatalf("ExternalJoin: %v", err)
+					}
+				}
+				forged := forgeCommitSignature(t, loadGroupForTest(t, alice, groupID), commit)
+				epochBefore, membersBefore := commitPolicyTestState(t, alice, groupID)
+				calls = 0
+
+				if err := entry.process(alice, ctx, groupID, forged); !errors.Is(err, ciphersuite.ErrInvalidSignature) {
+					t.Fatalf("commit with a wrong signature: err = %v, want ErrInvalidSignature", err)
+				}
+				if calls != 0 {
+					t.Fatalf("the policy ran %d time(s) on a commit with a wrong signature", calls)
+				}
+				epochAfter, membersAfter := commitPolicyTestState(t, alice, groupID)
+				if epochAfter != epochBefore || !slices.Equal(membersAfter, membersBefore) {
+					t.Fatalf("refused commit changed the state: epoch %d -> %d, members %v -> %v",
+						epochBefore, epochAfter, membersBefore, membersAfter)
+				}
+
+				if err := entry.process(alice, ctx, groupID, commit); err != nil {
+					t.Fatalf("valid commit: %v", err)
+				}
+				if calls == 0 {
+					t.Fatal("the policy did not see the valid commit")
+				}
+			})
+		}
+	}
 }
