@@ -4,11 +4,12 @@ name: Interop
 # implementations. The mlspp/openmls images are pulled prebuilt from GHCR
 # (published by build-interop-images.yml), so a full run takes ~5-10 min.
 #
-# Runs on every PR (no path filter: these jobs are required status checks,
-# and a required check whose workflow is skipped by a paths filter blocks
-# the PR forever), on pushes that touch protocol-relevant code, nightly
-# (catches upstream drift), and manually. The hours-long deep_random stress
-# configs live in the separate Stress workflow (weekly).
+# Runs on PRs and pushes to main that touch protocol-relevant code, nightly
+# (catches upstream drift), and manually. These jobs are not required status
+# checks: a required check whose workflow is skipped by a paths filter blocks
+# the PR forever, so remove the filter before making them required. The
+# hours-long deep_random stress configs live in the separate Stress workflow
+# (weekly).
 #
 # Cipher suite 5 (P-521) adds about 25 minutes, so PRs run suites 1-3 and the
 # other events also run suite 5 (the defaults of run-interop.sh).
@@ -26,6 +27,12 @@ on:
       - '.github/workflows/interop.yml'
   pull_request:
     branches: [main]
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'docker/**'
+      - 'interop/**'
+      - '.github/workflows/interop.yml'
 
 permissions:
   contents: read
