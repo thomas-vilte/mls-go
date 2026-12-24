@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 - The member list follows the credential of a leaf that an Update or an UpdatePath replaced. It kept the old credential, so `ListMembers`, the sender of a received message and the identity lookups of the Client showed the member's previous identity. A state saved by an earlier version whose member list already differs from the tree keeps that entry as it is, because the credential in the tree was never checked by a validator (#231).
 - `Client.Close` no longer panics when the stores given to `WithStorage` are values of a type that cannot be compared, such as a struct with a slice. Two such values count as different stores, so each one that implements `io.Closer` is closed; to share one store, pass the same pointer as both.
 - `ciphersuite.NewEd25519PrivateKey` refuses an `ed25519.PrivateKey` that is not 64 bytes long. It used to accept it, and signing with it or asking for its public key panicked later.
+- `Client.ProcessCommit` verifies the signature of a public commit before it calls the `ProposalPolicy`, as `ProcessPublicMessage` already did. The policy used to run on the proposals of a commit whose signature was wrong; the commit was still refused afterwards. With a policy set, a public commit for another group or epoch is also refused before the policy sees it.
 
 ### Other changes
 
