@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.10.0] - 2026-12-24
+
+[v1.10.0]: https://github.com/thomas-vilte/mls-go/compare/v1.9.0...v1.10.0
+
+This release continues the credential validation work of v1.9.0 (RFC 9420 §5.3.1). When a member changes its credential, in an Update or in the UpdatePath of a commit, the new one now goes through the credential validator and has to belong to the same participant; before, a member could replace its credential with any other. If your members change identity on purpose, implement `CredentialUpdateValidator` to allow it. The rest fixes how some commits are processed: a member could lose its group because of an error from its own validator, and the creator of a group made with `NewGroupFromReInit` could not process the next commit of another member. There are no breaking API changes. Numbers in parentheses are pull requests.
+
 ### New API
 
 - `group.CredentialUpdateValidator` can be implemented by a `CredentialValidator` to decide whether a member's new credential, in an Update proposal or the UpdatePath of a commit, is a valid successor of its current one (RFC 9420 §5.3.1). `group.ErrCredentialNotSuccessor` is the error of the default rule used when the validator does not implement it (#231).
@@ -12,8 +18,8 @@ All notable changes to this project will be documented in this file.
 
 - A member's new credential in an Update proposal or in the UpdatePath of a member's commit now goes through the credential validator, as RFC 9420 §5.3.1 requires; it was never checked, so a member could replace its credential with any other. The new credential is validated with `ValidateCredential` and then checked as a successor of the current one: with `ValidateCredentialUpdate` if the validator implements `CredentialUpdateValidator`, or else by requiring a credential for the same participant (the same basic identity, or the same issuer and subject for X.509, so a renewed certificate is accepted). Two X.509 certificates with an empty subject, which identify their holder only in subjectAltName, no longer count as the same participant just because they share an issuer; this also applies to the external commit that resyncs a member. An Update is checked when it is received and when a commit applies it. Groups without a validator check nothing, as before; the Client always has one, and forwards the successor check to the validator of `WithCredentialValidator` when it implements it. The LeafNode of an Update proposal, or of the UpdatePath of a member's commit, with the wrong `leaf_node_source` is refused with `ErrInvalidProposal` before its credential is checked (#231).
 - The member list follows the credential of a leaf that an Update or an UpdatePath replaced. It kept the old credential, so `ListMembers`, the sender of a received message and the identity lookups of the Client showed the member's previous identity. A state saved by an earlier version whose member list already differs from the tree keeps that entry as it is, because the credential in the tree was never checked by a validator (#231).
-- `Client.Close` no longer panics when the stores given to `WithStorage` are values of a type that cannot be compared, such as a struct with a slice. Two such values count as different stores, so each one that implements `io.Closer` is closed; to share one store, pass the same pointer as both.
-- `ciphersuite.NewEd25519PrivateKey` refuses an `ed25519.PrivateKey` that is not 64 bytes long. It used to accept it, and signing with it or asking for its public key panicked later.
+- `Client.Close` no longer panics when the stores given to `WithStorage` are values of a type that cannot be compared, such as a struct with a slice. Two such values count as different stores, so each one that implements `io.Closer` is closed; to share one store, pass the same pointer as both (#232).
+- `ciphersuite.NewEd25519PrivateKey` refuses an `ed25519.PrivateKey` that is not 64 bytes long. It used to accept it, and signing with it or asking for its public key panicked later (#232).
 - `Group.MergeCommit` and `Group.ProcessCommit` process a commit staged by another member's `Group` as a received one, with every check of `ProcessReceivedCommit`. They used to apply it without the credential validator and the other receiver checks, and with the committer's own keys. This only affects applications that pass a `StagedCommit` between groups in the same process: an invalid one is now refused, and the errors are those of `ProcessReceivedCommit`, such as `ErrRemovedFromGroup` when the commit removes the receiver or `ErrUnknownProposalRef` when it refers to a proposal the receiver does not have. A group loaded from a saved state refuses a commit with a path that its own member staged before, because it does not have the new private keys (#234).
 - The group returned by `NewGroupFromReInit` keeps the private key of its creator's leaf. Without it the creator could not process the first commit with a path from another member. A leaf encryption key that does not match the key package is refused (#234).
 - `Group.ProcessReceivedCommit` returns `*group.ErrInvalidSignature` for a commit with a wrong signature, as `MergeCommit` does (#234).
@@ -22,7 +28,8 @@ All notable changes to this project will be documented in this file.
 
 ### Other changes
 
-- Internal cleanup with no change in behavior or in the encoding: message bodies are read with the `framing` accessors instead of type assertions, the capability vectors are written and read with shared generic helpers, and the functional options of every package are applied by one helper. The interop server keeps its state in typed maps instead of `sync.Map`.
+- Internal cleanup with no change in behavior or in the encoding: message bodies are read with the `framing` accessors instead of type assertions, the capability vectors are written and read with shared generic helpers, and the functional options of every package are applied by one helper. The interop server keeps its state in typed maps instead of `sync.Map` (#232).
+- The interop workflow no longer runs on pull requests that only change docs (#236).
 
 ## [v1.9.0] - 2026-12-20
 
