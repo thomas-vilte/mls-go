@@ -1114,6 +1114,15 @@ func (c *Client) ProcessCommit(ctx context.Context, groupID, commitBytes []byte)
 			c.log(slog.LevelWarn, "processing commit failed: membership tag", "group", groupHex(groupID), "error", err)
 			return fmt.Errorf("verifying membership tag: %w", err)
 		}
+		// The membership tag does not prove who the sender is, and an external commit has none. The
+		// signature is checked here too, so the ProposalPolicy never runs on a commit whose
+		// sender is not authenticated. Without a policy the group's own check, below, is enough.
+		if c.proposalPolicies != nil && pubMsg.Content.ContentType() == framing.ContentTypeCommit {
+			if err := g.VerifyPublicMessage(pubMsg); err != nil {
+				c.log(slog.LevelWarn, "processing commit failed: verification", "group", groupHex(groupID), "error", err)
+				return fmt.Errorf("verifying commit: %w", err)
+			}
+		}
 		ac = &framing.AuthenticatedContent{
 			WireFormat:   framing.WireFormatPublicMessage,
 			Content:      pubMsg.Content,
