@@ -336,6 +336,8 @@ var (
 	ErrUnexpectedMessageType = errors.New("mls: unexpected MLS message type")
 	// ErrMemberNotFound is returned when a member identity cannot be resolved in the target group.
 	ErrMemberNotFound = errors.New("mls: member not found")
+	// ErrAmbiguousIdentity is returned when more than one member has the identity of the member to remove.
+	ErrAmbiguousIdentity = errors.New("mls: more than one member has that identity")
 	// ErrClientClosed is returned when a closed Client is used.
 	ErrClientClosed = errors.New("mls: client is closed")
 	// ErrStalePendingCommit is returned by ConfirmPendingCommit under CacheNone when the stored group state changed
@@ -829,7 +831,7 @@ func (c *Client) InviteMember(ctx context.Context, groupID, memberKeyPackageByte
 		Sender: cloneBytes(c.identity),
 		Add: &AddProposalInfo{
 			KeyPackage: cloneBytes(memberKeyPackageBytes),
-			Identity:   credentialIdentityBytes(memberKP.LeafNode.Credential),
+			Identity:   c.credentialIdentity(memberKP.LeafNode.Credential),
 		},
 	}); err != nil {
 		return nil, nil, fmt.Errorf("proposal policy rejected add: %w", err)
@@ -843,7 +845,7 @@ func (c *Client) InviteMember(ctx context.Context, groupID, memberKeyPackageByte
 		c.discardUnsavedChanges(g, entry)
 		return nil, nil, err2
 	}
-	c.log(slog.LevelInfo, "member invited", "group", groupHex(groupID), "epoch", g.Epoch().AsUint64(), "identity", credentialIdentityBytes(memberKP.LeafNode.Credential))
+	c.log(slog.LevelInfo, "member invited", "group", groupHex(groupID), "epoch", g.Epoch().AsUint64(), "identity", c.credentialIdentity(memberKP.LeafNode.Credential))
 	return commit, welcome, nil
 }
 
@@ -1011,7 +1013,7 @@ func (c *Client) ProposeAddMember(ctx context.Context, groupID, memberKPBytes []
 		Sender: cloneBytes(c.identity),
 		Add: &AddProposalInfo{
 			KeyPackage: cloneBytes(memberKPBytes),
-			Identity:   credentialIdentityBytes(memberKP.LeafNode.Credential),
+			Identity:   c.credentialIdentity(memberKP.LeafNode.Credential),
 		},
 	}); err != nil {
 		return nil, fmt.Errorf("proposal policy rejected add: %w", err)
@@ -1030,17 +1032,30 @@ func (c *Client) ProposeAddMember(ctx context.Context, groupID, memberKPBytes []
 	return msg, nil
 }
 
-// ProposeRemoveMember stores a Remove proposal locally and returns a signed PublicMessage.
+// ProposeRemoveMember stores a Remove proposal locally and returns a signed PublicMessage. It returns
+// ErrAmbiguousIdentity when more than one member has memberIdentity; use ProposeRemoveMemberByLeaf then.
 func (c *Client) ProposeRemoveMember(ctx context.Context, groupID, memberIdentity []byte) ([]byte, error) {
+	return c.proposeRemove(ctx, groupID, c.memberByIdentity(memberIdentity))
+}
+
+// ProposeRemoveMemberByLeaf is ProposeRemoveMember for the member at a leaf, the MemberInfo.LeafIndex of
+// ListMembers. A later commit can give the leaf of a removed member to a new one, so do not keep the index
+// from one epoch to another.
+func (c *Client) ProposeRemoveMemberByLeaf(ctx context.Context, groupID []byte, leafIndex uint32) ([]byte, error) {
+	return c.proposeRemove(ctx, groupID, memberByLeaf(leafIndex))
+}
+
+func (c *Client) proposeRemove(ctx context.Context, groupID []byte, find func(*group.Group) (*group.Member, error)) ([]byte, error) {
 	entry, g, err := c.lockGroup(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
 	defer entry.mu.Unlock()
-	leafIndex, err := findMemberLeafIndexByIdentity(g, memberIdentity)
+	member, err := find(g)
 	if err != nil {
 		return nil, err
 	}
+	leafIndex, memberIdentity := member.LeafIndex, c.credentialIdentity(member.Credential)
 	if err := c.reviewProposal(ctx, g, ReviewableProposal{
 		Type:   group.ProposalTypeRemove,
 		Sender: cloneBytes(c.identity),
@@ -1459,7 +1474,7 @@ func (c *Client) ReceiveMessage(ctx context.Context, groupID, ciphertextBytes []
 	received := &ReceivedMessage{
 		Plaintext:         cloneBytes(plaintext),
 		AuthenticatedData: cloneBytes(authenticatedData),
-		SenderIdentity:    credentialIdentityBytes(member.Credential),
+		SenderIdentity:    c.credentialIdentity(member.Credential),
 		SenderLeafIdx:     uint32(senderLeafIdx),
 	}
 	c.emitEvent(GroupEvent{
@@ -1480,16 +1495,30 @@ func (c *Client) ReceiveMessage(ctx context.Context, groupID, ciphertextBytes []
 //
 // The caller cannot remove itself with a commit: a Commit that removes its own committer is invalid
 // (RFC 9420 §12.2). Use LeaveGroup to leave the group.
+//
+// It returns ErrAmbiguousIdentity when more than one member has memberIdentity, for example the devices of one
+// user. Use RemoveMemberByLeaf to choose one.
 func (c *Client) RemoveMember(ctx context.Context, groupID, memberIdentity []byte) ([]byte, error) {
+	return c.removeMember(ctx, groupID, c.memberByIdentity(memberIdentity))
+}
+
+// RemoveMemberByLeaf is RemoveMember for the member at a leaf, the MemberInfo.LeafIndex of ListMembers. A later
+// commit can give the leaf of a removed member to a new one, so do not keep the index from one epoch to another.
+func (c *Client) RemoveMemberByLeaf(ctx context.Context, groupID []byte, leafIndex uint32) ([]byte, error) {
+	return c.removeMember(ctx, groupID, memberByLeaf(leafIndex))
+}
+
+func (c *Client) removeMember(ctx context.Context, groupID []byte, find func(*group.Group) (*group.Member, error)) ([]byte, error) {
 	entry, g, err := c.lockGroup(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
 	defer entry.mu.Unlock()
-	leafIndex, err := findMemberLeafIndexByIdentity(g, memberIdentity)
+	member, err := find(g)
 	if err != nil {
 		return nil, err
 	}
+	leafIndex, memberIdentity := member.LeafIndex, c.credentialIdentity(member.Credential)
 	// The check runs before the proposal is stored, so no Remove of the caller stays pending and blocks
 	// the next commit of this member.
 	if leafIndex == g.OwnLeafIndex() {
@@ -1655,7 +1684,7 @@ func (c *Client) ListMembers(ctx context.Context, groupID []byte) ([]MemberInfo,
 	members := g.GetMembers()
 	out := make([]MemberInfo, 0, len(members))
 	for _, member := range members {
-		out = append(out, memberInfoFromGroup(g, member))
+		out = append(out, c.memberInfoFromGroup(g, member))
 	}
 	return out, nil
 }
@@ -2399,6 +2428,26 @@ func isGroupStateNotFound(err error) bool {
 	return errors.Is(err, group.ErrGroupStateNotFound)
 }
 
+// credentialIdentity returns the identity of cred: the one of a basic credential, the end-entity certificate of
+// an X.509 one, and for a custom type what its CredentialHandler returns. It is nil when there is no handler or
+// the handler fails.
+func (c *Client) credentialIdentity(cred *credentials.Credential) []byte {
+	if cred == nil {
+		return nil
+	}
+	h := c.credentialHandlers.Get(cred.Type())
+	if h == nil || !isCustomCredentialType(cred.Type()) {
+		return credentialIdentityBytes(cred)
+	}
+	identity, err := h.Identity(cloneBytes(cred.OpaqueData))
+	if err != nil {
+		c.log(slog.LevelWarn, "extracting custom credential identity failed", "type", uint16(cred.Type()), "error", err)
+		return nil
+	}
+	return cloneBytes(identity)
+}
+
+// credentialIdentityBytes is credentialIdentity for the types the library knows. It returns nil for any other.
 func credentialIdentityBytes(cred *credentials.Credential) []byte {
 	if cred == nil {
 		return nil
@@ -2417,7 +2466,7 @@ func credentialIdentityBytes(cred *credentials.Credential) []byte {
 	}
 }
 
-func memberInfoFromGroup(g *group.Group, member *group.Member) MemberInfo {
+func (c *Client) memberInfoFromGroup(g *group.Group, member *group.Member) MemberInfo {
 	if member == nil {
 		return MemberInfo{}
 	}
@@ -2428,7 +2477,7 @@ func memberInfoFromGroup(g *group.Group, member *group.Member) MemberInfo {
 
 	return MemberInfo{
 		LeafIndex:  uint32(member.LeafIndex),
-		Identity:   credentialIdentityBytes(member.Credential),
+		Identity:   c.credentialIdentity(member.Credential),
 		SigningKey: signingKey,
 	}
 }
@@ -2589,12 +2638,12 @@ func (c *Client) CommitPendingProposalsStaged(ctx context.Context, groupID []byt
 		switch stored.Proposal.Type {
 		case group.ProposalTypeAdd:
 			if stored.Proposal.Add != nil && stored.Proposal.Add.KeyPackage != nil && stored.Proposal.Add.KeyPackage.LeafNode != nil {
-				joinIdentities = append(joinIdentities, credentialIdentityBytes(stored.Proposal.Add.KeyPackage.LeafNode.Credential))
+				joinIdentities = append(joinIdentities, c.credentialIdentity(stored.Proposal.Add.KeyPackage.LeafNode.Credential))
 			}
 		case group.ProposalTypeRemove:
 			if stored.Proposal.Remove != nil {
 				if member, ok := g.GetMember(stored.Proposal.Remove.Removed); ok && member != nil {
-					removeIdentities = append(removeIdentities, credentialIdentityBytes(member.Credential))
+					removeIdentities = append(removeIdentities, c.credentialIdentity(member.Credential))
 				}
 			}
 		}
@@ -2866,12 +2915,12 @@ func (c *Client) commitPendingProposalsWithOptions(ctx context.Context, g *group
 		switch stored.Proposal.Type {
 		case group.ProposalTypeAdd:
 			if stored.Proposal.Add != nil && stored.Proposal.Add.KeyPackage != nil && stored.Proposal.Add.KeyPackage.LeafNode != nil {
-				joinIdentities = append(joinIdentities, credentialIdentityBytes(stored.Proposal.Add.KeyPackage.LeafNode.Credential))
+				joinIdentities = append(joinIdentities, c.credentialIdentity(stored.Proposal.Add.KeyPackage.LeafNode.Credential))
 			}
 		case group.ProposalTypeRemove:
 			if stored.Proposal.Remove != nil {
 				if member, ok := g.GetMember(stored.Proposal.Remove.Removed); ok && member != nil {
-					removeIdentities = append(removeIdentities, credentialIdentityBytes(member.Credential))
+					removeIdentities = append(removeIdentities, c.credentialIdentity(member.Credential))
 				}
 			}
 		}
@@ -2952,13 +3001,41 @@ func (c *Client) commitPendingProposalsWithOptions(ctx context.Context, g *group
 	return commitBytes, welcomeMsg.Marshal(), nil
 }
 
-func findMemberLeafIndexByIdentity(g *group.Group, memberIdentity []byte) (group.LeafNodeIndex, error) {
-	for _, member := range g.GetMembers() {
-		if bytes.Equal(credentialIdentityBytes(member.Credential), memberIdentity) {
-			return member.LeafIndex, nil
+// memberByIdentity returns a function that finds the only member with that identity. An identity does not name
+// one member when a user joined with more than one device, so more than one match is ErrAmbiguousIdentity.
+func (c *Client) memberByIdentity(identity []byte) func(*group.Group) (*group.Member, error) {
+	return func(g *group.Group) (*group.Member, error) {
+		// A credential whose identity is not known has none, so an empty identity must not match it.
+		if len(identity) == 0 {
+			return nil, ErrMemberNotFound
 		}
+		var found *group.Member
+		for _, member := range g.GetMembers() {
+			if !bytes.Equal(c.credentialIdentity(member.Credential), identity) {
+				continue
+			}
+			if found != nil {
+				return nil, fmt.Errorf("%w: at least leaves %d and %d", ErrAmbiguousIdentity,
+					min(found.LeafIndex, member.LeafIndex), max(found.LeafIndex, member.LeafIndex))
+			}
+			found = member
+		}
+		if found == nil {
+			return nil, ErrMemberNotFound
+		}
+		return found, nil
 	}
-	return 0, ErrMemberNotFound
+}
+
+// memberByLeaf returns a function that finds the member at that leaf.
+func memberByLeaf(leafIndex uint32) func(*group.Group) (*group.Member, error) {
+	return func(g *group.Group) (*group.Member, error) {
+		member, ok := g.GetMember(group.LeafNodeIndex(leafIndex))
+		if !ok || member == nil || !member.Active {
+			return nil, ErrMemberNotFound
+		}
+		return member, nil
+	}
 }
 
 func (c *Client) validateCredential(ctx context.Context, cred *credentials.Credential) error {
@@ -2976,18 +3053,14 @@ func (c *Client) validateCredential(ctx context.Context, cred *credentials.Crede
 		}
 		return nil
 	default:
-		if c.credentialHandlers == nil {
-			return ErrUnknownCredentialType
-		}
 		h := c.credentialHandlers.Get(cred.Type())
 		if h == nil {
 			return ErrUnknownCredentialType
 		}
-		raw := cred.Identity
-		if err := h.Validate(ctx, raw); err != nil {
+		if err := h.Validate(ctx, cloneBytes(cred.OpaqueData)); err != nil {
 			return fmt.Errorf("validating custom credential type 0x%04x: %w", uint16(cred.Type()), err)
 		}
-		if _, err := h.Identity(raw); err != nil {
+		if _, err := h.Identity(cloneBytes(cred.OpaqueData)); err != nil {
 			return fmt.Errorf("extracting custom credential identity for type 0x%04x: %w", uint16(cred.Type()), err)
 		}
 		return nil
@@ -3136,14 +3209,14 @@ func (s *clientGroupSnapshot) Extensions() []group.Extension {
 	return out
 }
 
-func newClientGroupSnapshot(g *group.Group) *clientGroupSnapshot {
+func (c *Client) newClientGroupSnapshot(g *group.Group) *clientGroupSnapshot {
 	if g == nil {
 		return nil
 	}
 	members := g.GetMembers()
 	memberIdentities := make([][]byte, 0, len(members))
 	for _, member := range members {
-		memberIdentities = append(memberIdentities, credentialIdentityBytes(member.Credential))
+		memberIdentities = append(memberIdentities, c.credentialIdentity(member.Credential))
 	}
 
 	gc := g.GroupContext()
@@ -3163,7 +3236,7 @@ func newClientGroupSnapshot(g *group.Group) *clientGroupSnapshot {
 	}
 }
 
-func senderIdentityForLeaf(g *group.Group, sender group.LeafNodeIndex) []byte {
+func (c *Client) senderIdentityForLeaf(g *group.Group, sender group.LeafNodeIndex) []byte {
 	if g == nil {
 		return nil
 	}
@@ -3171,10 +3244,10 @@ func senderIdentityForLeaf(g *group.Group, sender group.LeafNodeIndex) []byte {
 	if !ok || member == nil {
 		return nil
 	}
-	return credentialIdentityBytes(member.Credential)
+	return c.credentialIdentity(member.Credential)
 }
 
-func reviewableProposalFromProposal(g *group.Group, proposal *group.Proposal, senderIdentity []byte) ReviewableProposal {
+func (c *Client) reviewableProposalFromProposal(g *group.Group, proposal *group.Proposal, senderIdentity []byte) ReviewableProposal {
 	reviewable := ReviewableProposal{Sender: cloneBytes(senderIdentity)}
 	if proposal == nil {
 		return reviewable
@@ -3184,7 +3257,7 @@ func reviewableProposalFromProposal(g *group.Group, proposal *group.Proposal, se
 	if proposal.Type == group.ProposalTypeAdd && proposal.Add != nil && proposal.Add.KeyPackage != nil {
 		identity := []byte(nil)
 		if proposal.Add.KeyPackage.LeafNode != nil {
-			identity = credentialIdentityBytes(proposal.Add.KeyPackage.LeafNode.Credential)
+			identity = c.credentialIdentity(proposal.Add.KeyPackage.LeafNode.Credential)
 		}
 		reviewable.Add = &AddProposalInfo{Identity: identity}
 		reviewable.Add.KeyPackage = cloneBytes(proposal.Add.KeyPackage.Marshal())
@@ -3192,7 +3265,7 @@ func reviewableProposalFromProposal(g *group.Group, proposal *group.Proposal, se
 	if proposal.Type == group.ProposalTypeRemove && proposal.Remove != nil {
 		reviewable.Remove = &RemoveProposalInfo{RemovedIndex: uint32(proposal.Remove.Removed)}
 		if member, ok := g.GetMember(proposal.Remove.Removed); ok && member != nil {
-			reviewable.Remove.Identity = credentialIdentityBytes(member.Credential)
+			reviewable.Remove.Identity = c.credentialIdentity(member.Credential)
 		}
 	}
 	return reviewable
@@ -3202,7 +3275,7 @@ func (c *Client) reviewProposal(ctx context.Context, g *group.Group, proposal Re
 	if c.proposalPolicies == nil {
 		return nil
 	}
-	snapshot := newClientGroupSnapshot(g)
+	snapshot := c.newClientGroupSnapshot(g)
 	if err := c.proposalPolicies.ReviewProposal(ctx, snapshot, proposal); err != nil {
 		return fmt.Errorf("reviewing proposal with policy hook: %w", err)
 	}
@@ -3213,12 +3286,12 @@ func (c *Client) reviewStoredProposals(ctx context.Context, g *group.Group) erro
 	if c.proposalPolicies == nil {
 		return nil
 	}
-	snapshot := newClientGroupSnapshot(g)
+	snapshot := c.newClientGroupSnapshot(g)
 	for _, stored := range g.StoredProposals() {
 		if stored.Proposal == nil {
 			continue
 		}
-		reviewable := reviewableProposalFromProposal(g, stored.Proposal, senderIdentityForLeaf(g, stored.Sender))
+		reviewable := c.reviewableProposalFromProposal(g, stored.Proposal, c.senderIdentityForLeaf(g, stored.Sender))
 		if err := c.proposalPolicies.ReviewProposal(ctx, snapshot, reviewable); err != nil {
 			return fmt.Errorf("proposal policy rejected stored proposal: %w", err)
 		}
@@ -3240,9 +3313,9 @@ func (c *Client) reviewableProposalFromPublicMessage(g *group.Group, pm *framing
 	}
 	var senderIdentity []byte
 	if pm.Content.Sender.Type == framing.SenderTypeMember {
-		senderIdentity = senderIdentityForLeaf(g, group.LeafNodeIndex(pm.Content.Sender.LeafIndex))
+		senderIdentity = c.senderIdentityForLeaf(g, group.LeafNodeIndex(pm.Content.Sender.LeafIndex))
 	}
-	return reviewableProposalFromProposal(g, proposal, senderIdentity), nil
+	return c.reviewableProposalFromProposal(g, proposal, senderIdentity), nil
 }
 
 // reviewInlineCommitProposals applies the ProposalPolicy to the proposals that a received commit
@@ -3267,14 +3340,14 @@ func (c *Client) reviewInlineCommitProposals(ctx context.Context, g *group.Group
 	}
 	var senderIdentity []byte
 	if ac.Content.Sender.Type == framing.SenderTypeMember {
-		senderIdentity = senderIdentityForLeaf(g, group.LeafNodeIndex(senderLeafIdx))
+		senderIdentity = c.senderIdentityForLeaf(g, group.LeafNodeIndex(senderLeafIdx))
 	}
 	for _, por := range commit.Proposals {
 		proposal := por.Proposal
 		if proposal == nil {
 			continue
 		}
-		if err := c.reviewProposal(ctx, g, reviewableProposalFromProposal(g, proposal, senderIdentity)); err != nil {
+		if err := c.reviewProposal(ctx, g, c.reviewableProposalFromProposal(g, proposal, senderIdentity)); err != nil {
 			return fmt.Errorf("proposal policy rejected inline proposal: %w", err)
 		}
 	}

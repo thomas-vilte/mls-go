@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,10 @@ type rejectingValidator struct {
 	rejectIdentity string
 }
 
+// errRevokedCredential is the error of testCredentialHandler for a body that starts with "revoked:".
+var errRevokedCredential = errors.New("test: credential revoked")
+
+// testCredentialHandler handles a type whose body is "status:identity".
 type testCredentialHandler struct {
 	called *bool
 }
@@ -58,6 +63,9 @@ func (h testCredentialHandler) Validate(_ context.Context, raw []byte) error {
 	if len(raw) == 0 {
 		return fmt.Errorf("credential payload is empty")
 	}
+	if bytes.HasPrefix(raw, []byte("revoked:")) {
+		return errRevokedCredential
+	}
 	return nil
 }
 
@@ -65,7 +73,8 @@ func (h testCredentialHandler) Identity(raw []byte) ([]byte, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("credential payload is empty")
 	}
-	return append([]byte(nil), raw...), nil
+	_, identity, _ := bytes.Cut(raw, []byte(":"))
+	return identity, nil
 }
 
 type rejectAddPolicy struct{}
@@ -433,9 +442,12 @@ func TestClientValidateCredential_CustomTypeRequiresHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating client without handler: %v", err)
 	}
-	customCred := &credentials.Credential{
+	customCred, err := credentials.UnmarshalCredential((&credentials.Credential{
 		CredentialType: credentials.CredentialType(0xFF01),
-		Identity:       []byte("custom:alice"),
+		OpaqueData:     []byte("custom:alice"),
+	}).Marshal())
+	if err != nil {
+		t.Fatalf("UnmarshalCredential: %v", err)
 	}
 	if err := withoutHandler.validateCredential(ctx, customCred); !errors.Is(err, ErrUnknownCredentialType) {
 		t.Fatalf("validateCredential without handler = %v, want ErrUnknownCredentialType", err)
@@ -455,6 +467,121 @@ func TestClientValidateCredential_CustomTypeRequiresHandler(t *testing.T) {
 	}
 	if !called {
 		t.Fatal("custom credential handler was not called")
+	}
+	if got := withHandler.credentialIdentity(customCred); string(got) != "alice" {
+		t.Fatalf("credentialIdentity = %q, want the one the handler returns", got)
+	}
+	if got := withoutHandler.credentialIdentity(customCred); got != nil {
+		t.Fatalf("credentialIdentity without a handler = %q, want nil", got)
+	}
+}
+
+// TestCredentialHandlerChecksExternalSender checks that the handler of a custom credential type gets the body of
+// the credential of an external sender, and that a group with a sender the handler refuses is not created.
+func TestCredentialHandlerChecksExternalSender(t *testing.T) {
+	ctx := t.Context()
+	cs := ciphersuite.MLS128DHKEMP256
+	sender, _, err := credentials.GenerateCredentialWithKeyForCS([]byte("ds"), cs)
+	if err != nil {
+		t.Fatalf("GenerateCredentialWithKeyForCS: %v", err)
+	}
+	for _, tc := range []struct {
+		body    string
+		wantErr bool
+	}{
+		{"custom:ds", false},
+		{"revoked:ds", true},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			alice, err := NewClient([]byte("alice"), cs, WithCredentialHandler(0xFF01, testCredentialHandler{}))
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			t.Cleanup(func() { _ = alice.Close() })
+			kp, err := alice.FreshKeyPackageBytes(ctx)
+			if err != nil {
+				t.Fatalf("FreshKeyPackageBytes: %v", err)
+			}
+			cred := &credentials.Credential{CredentialType: 0xFF01, OpaqueData: []byte(tc.body)}
+			entry := tls.NewWriter()
+			entry.WriteVLBytes(sender.SignatureKeyBytes)
+			entry.WriteRaw(cred.Marshal())
+			list := tls.NewWriter()
+			list.WriteVLBytes(entry.Bytes())
+
+			_, err = alice.CreateGroupWithExtensions(ctx, []byte("group"), kp,
+				[]group.Extension{{Type: mlsext.ExtensionTypeExternalSenders, Data: list.Bytes()}})
+			if tc.wantErr != errors.Is(err, errRevokedCredential) || (!tc.wantErr && err != nil) {
+				t.Fatalf("CreateGroupWithExtensions with sender %q: err = %v, want refused = %t", tc.body, err, tc.wantErr)
+			}
+			if _, err := alice.Epoch(ctx, []byte("group")); tc.wantErr != errors.Is(err, ErrGroupNotFound) {
+				t.Fatalf("Epoch after sender %q: err = %v, want group missing = %t", tc.body, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestRemoveMemberWithRepeatedIdentity checks that removing by identity is refused when two members have it, and
+// that removing by leaf removes the chosen one, with a commit and with a proposal.
+func TestRemoveMemberWithRepeatedIdentity(t *testing.T) {
+	ctx := t.Context()
+	for _, propose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("propose=%t", propose), func(t *testing.T) {
+			alice := newCommitPolicyTestClient(t, "alice")
+			groupID, err := alice.CreateGroup(ctx)
+			if err != nil {
+				t.Fatalf("CreateGroup: %v", err)
+			}
+			for range 2 {
+				kp, err := newCommitPolicyTestClient(t, "bob").FreshKeyPackageBytes(ctx)
+				if err != nil {
+					t.Fatalf("FreshKeyPackageBytes: %v", err)
+				}
+				if _, _, err := alice.InviteMember(ctx, groupID, kp); err != nil {
+					t.Fatalf("InviteMember: %v", err)
+				}
+			}
+			byIdentity, byLeaf := alice.RemoveMember, alice.RemoveMemberByLeaf
+			if propose {
+				byIdentity, byLeaf = alice.ProposeRemoveMember, alice.ProposeRemoveMemberByLeaf
+			}
+
+			for identity, want := range map[string]error{"bob": ErrAmbiguousIdentity, "": ErrMemberNotFound, "carol": ErrMemberNotFound} {
+				if _, err := byIdentity(ctx, groupID, []byte(identity)); !errors.Is(err, want) {
+					t.Errorf("removing %q by identity: err = %v, want %v", identity, err, want)
+				}
+			}
+			if _, err := byLeaf(ctx, groupID, 7); !errors.Is(err, ErrMemberNotFound) {
+				t.Errorf("removing leaf 7: err = %v, want ErrMemberNotFound", err)
+			}
+
+			if _, err := byLeaf(ctx, groupID, 2); err != nil {
+				t.Fatalf("removing leaf 2: %v", err)
+			}
+			if propose {
+				if _, _, err := alice.CommitPendingProposals(ctx, groupID); err != nil {
+					t.Fatalf("CommitPendingProposals: %v", err)
+				}
+			}
+			members, err := alice.ListMembers(ctx, groupID)
+			if err != nil {
+				t.Fatalf("ListMembers: %v", err)
+			}
+			leaves := make([]uint32, 0, len(members))
+			for _, m := range members {
+				leaves = append(leaves, m.LeafIndex)
+			}
+			slices.Sort(leaves)
+			if !slices.Equal(leaves, []uint32{0, 1}) {
+				t.Fatalf("leaves after removing leaf 2 = %v, want [0 1]", leaves)
+			}
+			if !propose {
+				// With only one bob left, his identity is enough again.
+				if _, err := alice.RemoveMember(ctx, groupID, []byte("bob")); err != nil {
+					t.Fatalf("RemoveMember(bob): %v", err)
+				}
+			}
+		})
 	}
 }
 
