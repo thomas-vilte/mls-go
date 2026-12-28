@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### New API
 
 - `Client.RemoveMemberByLeaf` and `Client.ProposeRemoveMemberByLeaf` are `RemoveMember` and `ProposeRemoveMember` for the member at a leaf, the `LeafIndex` that `ListMembers` returns.
+- `framing.SplitProposalMessages` splits a list of proposals sent one after another as MLSMessages with no length of their own, as in opcode 27 of Discord's DAVE protocol. It returns the bytes of each message, to pass to `UnmarshalMLSMessage`, which still takes exactly one.
 
 ### Fixes
 
