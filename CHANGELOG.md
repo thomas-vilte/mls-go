@@ -4,15 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.11.0] - 2026-12-27
+
+[v1.11.0]: https://github.com/thomas-vilte/mls-go/compare/v1.10.0...v1.11.0
+
+This release adds a function to split a list of proposal messages and two functions to remove a member by its leaf. `RemoveMember` and `ProposeRemoveMember` now return an error when more than one member has the identity, where they used to remove any of them. If your users can join a group with several devices under one identity, handle `ErrAmbiguousIdentity` and choose the member with the new functions. A `CredentialHandler` now gets the content of the custom credential it has to check. There are no breaking API changes. Numbers in parentheses are pull requests.
+
 ### New API
 
-- `Client.RemoveMemberByLeaf` and `Client.ProposeRemoveMemberByLeaf` are `RemoveMember` and `ProposeRemoveMember` for the member at a leaf, the `LeafIndex` that `ListMembers` returns.
-- `framing.SplitProposalMessages` splits a list of proposals sent one after another as MLSMessages with no length of their own, as in opcode 27 of Discord's DAVE protocol. It returns the bytes of each message, to pass to `UnmarshalMLSMessage`, which still takes exactly one.
+- `Client.RemoveMemberByLeaf` and `Client.ProposeRemoveMemberByLeaf` are `RemoveMember` and `ProposeRemoveMember` for the member at a leaf, the `LeafIndex` that `ListMembers` returns. `ErrAmbiguousIdentity` is the error of `RemoveMember` and `ProposeRemoveMember` when an identity is not enough to choose (#238).
+- `framing.SplitProposalMessages` splits a list of proposals sent one after another as MLSMessages with no length of their own, as in opcode 27 of Discord's DAVE protocol. It returns the bytes of each message, to pass to `UnmarshalMLSMessage`, which still takes exactly one (#239).
 
 ### Fixes
 
-- `Client.RemoveMember` and `Client.ProposeRemoveMember` return `ErrAmbiguousIdentity` when more than one member has the identity, for example the devices of one user. They used to remove any of them, not always the same one. Use the new functions to choose. An empty identity returns `ErrMemberNotFound`.
-- A `CredentialHandler` now gets the body of the custom credential. It got nil for every credential received from another member or in an `external_senders` extension, so it could not refuse any of them by its content. The body is `Credential.OpaqueData`; a credential built by hand with `Identity` instead was already sent with an empty body. For a member with a custom type the Client uses the identity the handler returns, but adding such a member is still not supported: the library refuses its key package.
+- `Client.RemoveMember` and `Client.ProposeRemoveMember` return `ErrAmbiguousIdentity` when more than one member has the identity, for example the devices of one user. They used to remove any of them, not always the same one. Use the new functions to choose. An empty identity returns `ErrMemberNotFound` (#238).
+- A `CredentialHandler` now gets the body of the custom credential. It got nil for every credential received from another member or in an `external_senders` extension, so it could not refuse any of them by its content. The body is `Credential.OpaqueData`; a credential built by hand with `Identity` instead was already sent with an empty body. For a member with a custom type the Client uses the identity the handler returns, but adding such a member is still not supported: the library refuses its key package (#238).
 
 ## [v1.10.0] - 2026-12-24
 
