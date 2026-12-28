@@ -9,10 +9,21 @@ import (
 
 // CredentialHandler handles custom credential types for applications that need
 // non-standard credential validation (e.g., custom authz, external PKI, LDAP).
+//
+// raw is Credential.OpaqueData, the body of the credential as it was received, without its length prefix. The
+// handler does not get the signature key that comes with the credential.
 type CredentialHandler interface {
 	Type() credentials.CredentialType
+	// Validate returns an error if the credential must be refused.
 	Validate(ctx context.Context, raw []byte) error
+	// Identity returns the identity the Client reports for the credential. It can be called often and from
+	// several goroutines.
 	Identity(raw []byte) ([]byte, error)
+}
+
+// isCustomCredentialType reports whether t is a type that only a CredentialHandler can interpret.
+func isCustomCredentialType(t credentials.CredentialType) bool {
+	return t != credentials.BasicCredential && t != credentials.X509Credential
 }
 
 // CredentialHandlerRegistry manages custom credential handlers.
@@ -48,22 +59,14 @@ func (r *CredentialHandlerRegistry) Validate(ctx context.Context, cred *credenti
 	if r == nil || cred == nil {
 		return nil
 	}
-	switch cred.Type() {
-	case credentials.BasicCredential, credentials.X509Credential:
+	if !isCustomCredentialType(cred.Type()) {
 		return cred.Validate()
-	default:
-		h := r.Get(cred.Type())
-		if h == nil {
-			return ErrUnknownCredentialType
-		}
-		var data []byte
-		if cred.Type() == credentials.X509Credential && len(cred.Certificates) > 0 {
-			data = cred.Certificates[0]
-		} else {
-			data = cred.Identity
-		}
-		return h.Validate(ctx, data)
 	}
+	h := r.Get(cred.Type())
+	if h == nil {
+		return ErrUnknownCredentialType
+	}
+	return h.Validate(ctx, cloneBytes(cred.OpaqueData))
 }
 
 // ErrUnknownCredentialType is returned when a credential type has no registered handler.

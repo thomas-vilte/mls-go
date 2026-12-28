@@ -160,11 +160,13 @@ client.JoinGroup(ctx, welcomeBytes)                     // → groupID
 client.JoinGroupWithRatchetTree(ctx, welcomeBytes, tree, nil) // tree sent apart from the Welcome
 client.ExternalJoin(ctx, groupInfoBytes)                // → groupID, commit
 client.RemoveMember(ctx, groupID, memberIdentity)       // → commit (not the caller's own identity)
+client.RemoveMemberByLeaf(ctx, groupID, leafIndex)      // when several members share an identity (leaf from ListMembers)
 client.LeaveGroup(ctx, groupID)                         // → signed Remove proposal; local state deleted - see note below
 
 // Proposals (batch flow)
 client.ProposeAddMember(ctx, groupID, memberKPBytes)    // → signed PublicMessage
 client.ProposeRemoveMember(ctx, groupID, memberIdentity)
+client.ProposeRemoveMemberByLeaf(ctx, groupID, leafIndex)
 client.CommitPendingProposals(ctx, groupID)             // → commit, welcome (auto-merge)
 client.CancelPendingProposals(ctx, groupID)             // discard without committing
 client.ProcessPublicMessage(ctx, groupID, msgBytes)      // proposal or commit sent as a PublicMessage

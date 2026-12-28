@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### New API
+
+- `Client.RemoveMemberByLeaf` and `Client.ProposeRemoveMemberByLeaf` are `RemoveMember` and `ProposeRemoveMember` for the member at a leaf, the `LeafIndex` that `ListMembers` returns.
+
+### Fixes
+
+- `Client.RemoveMember` and `Client.ProposeRemoveMember` return `ErrAmbiguousIdentity` when more than one member has the identity, for example the devices of one user. They used to remove any of them, not always the same one. Use the new functions to choose. An empty identity returns `ErrMemberNotFound`.
+- A `CredentialHandler` now gets the body of the custom credential. It got nil for every credential received from another member or in an `external_senders` extension, so it could not refuse any of them by its content. The body is `Credential.OpaqueData`; a credential built by hand with `Identity` instead was already sent with an empty body. For a member with a custom type the Client uses the identity the handler returns, but adding such a member is still not supported: the library refuses its key package.
+
 ## [v1.10.0] - 2026-12-24
 
 [v1.10.0]: https://github.com/thomas-vilte/mls-go/compare/v1.9.0...v1.10.0
