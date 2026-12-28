@@ -3,7 +3,9 @@ package group
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/thomas-vilte/mls-go/ciphersuite"
@@ -120,4 +122,145 @@ func commitPublicMessageWithoutTail(body []byte) []byte {
 	w.WriteUint8(uint8(framing.ContentTypeCommit))
 	w.WriteRaw(body)
 	return w.Bytes()
+}
+
+// splitTestMessages returns proposals in PublicMessages: an Add and a Remove of an external sender, and an Add and a
+// Remove of a member, which carry a membership_tag.
+func splitTestMessages(t testing.TB) [][]byte {
+	t.Helper()
+	g, memberSig, extSig := newGroupWithExternalSender(t)
+	messages := [][]byte{
+		framing.NewMLSMessagePublic(externalSenderProposalMessage(t, g, extSig, addProposalForNewMember(t, g))).Marshal(),
+		framing.NewMLSMessagePublic(externalSenderProposalMessage(t, g, extSig, NewRemoveProposal(0))).Marshal(),
+	}
+	for _, p := range []*Proposal{addProposalForNewMember(t, g), NewRemoveProposal(0)} {
+		message, err := g.SignProposalAsPublicMessage(p, memberSig)
+		if err != nil {
+			t.Fatalf("SignProposalAsPublicMessage: %v", err)
+		}
+		messages = append(messages, message)
+	}
+	return messages
+}
+
+// TestSplitProposalMessages checks that a list of proposal messages is split into the bytes of each message, and
+// that UnmarshalMLSMessage takes each of them but not the list.
+func TestSplitProposalMessages(t *testing.T) {
+	m := splitTestMessages(t)
+	extAdd, extRemove, memberAdd, memberRemove := m[0], m[1], m[2], m[3]
+	update := splitTestPublicMessage(framing.ProposalBody{
+		Data: ProposalMarshal(NewUpdateProposal(newTestUser(t, "updated").kp.LeafNode)),
+	}).Marshal()
+
+	for _, tc := range []struct {
+		name     string
+		messages [][]byte
+	}{
+		{"empty list", nil},
+		{"external add", [][]byte{extAdd}},
+		{"external remove", [][]byte{extRemove}},
+		{"member add", [][]byte{memberAdd}},
+		{"external add and remove", [][]byte{extAdd, extRemove}},
+		{"member remove and add", [][]byte{memberRemove, memberAdd}},
+		{"update and remove", [][]byte{update, memberRemove}},
+		{"three of both senders", [][]byte{extRemove, memberAdd, extAdd}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			list := bytes.Join(tc.messages, nil)
+			got, err := framing.SplitProposalMessages(list)
+			if err != nil {
+				t.Fatalf("SplitProposalMessages: %v", err)
+			}
+			if !slices.EqualFunc(got, tc.messages, bytes.Equal) {
+				t.Fatalf("SplitProposalMessages = %x, want %x", got, tc.messages)
+			}
+			for i, message := range got {
+				if _, err := framing.UnmarshalMLSMessage(message); err != nil {
+					t.Errorf("UnmarshalMLSMessage(message %d): %v", i, err)
+				}
+			}
+			if len(got) > 1 {
+				if _, err := framing.UnmarshalMLSMessage(list); err == nil {
+					t.Error("UnmarshalMLSMessage took a list of messages as one")
+				}
+				// Appending to a message must not write over the next one.
+				_ = append(got[0], 0xFF)
+				if !bytes.Equal(got[1], tc.messages[1]) {
+					t.Error("append to the first message changed the second")
+				}
+			}
+		})
+	}
+}
+
+// TestSplitProposalMessagesRefusesTheWholeList checks that one bad entry after a good one gives an error and no
+// messages.
+func TestSplitProposalMessagesRefusesTheWholeList(t *testing.T) {
+	m := splitTestMessages(t)
+	extAdd, memberRemove := m[0], m[3]
+
+	commit := splitTestPublicMessage(framing.CommitBody{Data: []byte{0x00, 0x00}}) // no proposals, no path
+	commit.PublicMessage.Auth.ConfirmationTag = []byte("tag")
+	unknownProposal := splitTestPublicMessage(framing.ProposalBody{Data: []byte{0xFF, 0x01, 0x00}})
+	user := newTestUser(t, "wrapped")
+	wrapped := func(proposalType ProposalType, content []byte) []byte {
+		w := tls.NewWriter()
+		w.WriteUint16(uint16(proposalType))
+		w.WriteVLBytes(content)
+		message := splitTestPublicMessage(framing.ProposalBody{Data: w.Bytes()}).Marshal()
+		if _, err := framing.UnmarshalMLSMessage(message); err != nil {
+			t.Fatalf("precondition: UnmarshalMLSMessage of a wrapped proposal: %v", err)
+		}
+		return message
+	}
+	otherVersion := bytes.Clone(extAdd)
+	otherVersion[1] = 0x02
+
+	for _, tc := range []struct {
+		name string
+		bad  []byte
+		want error // nil when any error will do
+	}{
+		{"commit", commit.Marshal(), framing.ErrInvalidContentType},
+		{"application message", splitTestPublicMessage(framing.ApplicationData{Data: []byte("hi")}).Marshal(), framing.ErrInvalidContentType},
+		{"not a PublicMessage", (&framing.MLSMessage{Welcome: []byte{0x00}}).Marshal(), framing.ErrInvalidWireFormat},
+		{"other version", otherVersion, framing.ErrInvalidMessage},
+		{"wrapped add", wrapped(ProposalTypeAdd, user.kp.Marshal()), framing.ErrInvalidMessage},
+		{"wrapped update", wrapped(ProposalTypeUpdate, user.kp.LeafNode.Marshal()), framing.ErrInvalidMessage},
+		{"unknown proposal type", unknownProposal.Marshal(), nil},
+		{"garbage", []byte{0x00}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := framing.SplitProposalMessages(slices.Concat(extAdd, tc.bad))
+			if err == nil || got != nil {
+				t.Fatalf("SplitProposalMessages = %x, %v, want an error and no messages", got, err)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("SplitProposalMessages: err = %v, want %v", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("last message cut", func(t *testing.T) {
+		for _, last := range [][]byte{extAdd, memberRemove} {
+			for n := 1; n < len(last); n++ {
+				if got, err := framing.SplitProposalMessages(slices.Concat(extAdd, last[:n])); err == nil || got != nil {
+					t.Fatalf("last message cut to %d of %d bytes: got %x, %v, want an error and no messages", n, len(last), got, err)
+				}
+			}
+		}
+	})
+}
+
+// splitTestPublicMessage returns an unsigned PublicMessage of leaf 0 with that body.
+func splitTestPublicMessage(body framing.FramedContentBody) *framing.MLSMessage {
+	return framing.NewMLSMessagePublic(&framing.PublicMessage{
+		Content: framing.FramedContent{
+			GroupID: []byte("group"),
+			Sender:  framing.Sender{Type: framing.SenderTypeMember},
+			Body:    body,
+		},
+		Auth:          framing.FramedContentAuthData{Signature: ciphersuite.NewSignature([]byte("signature"))},
+		MembershipTag: []byte("tag"),
+	})
 }

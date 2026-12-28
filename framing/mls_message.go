@@ -1,6 +1,7 @@
 package framing
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/thomas-vilte/mls-go/internal/tls"
@@ -167,4 +168,116 @@ func UnmarshalMLSMessage(data []byte) (*MLSMessage, error) {
 	default:
 		return nil, fmt.Errorf("%w: %d", ErrInvalidWireFormat, wf)
 	}
+}
+
+// SplitProposalMessages splits the contents of an MLSMessage list<V> whose entries are PublicMessages carrying a
+// proposal. The entries have no length of their own, so UnmarshalMLSMessage, which takes exactly one message,
+// cannot read them from the list.
+//
+// data is the list without its length prefix. The messages come back in order as slices of data, not re-encoded.
+// An empty list has no messages.
+//
+// It only finds where each message ends: it verifies nothing, and each message still has to go through
+// UnmarshalMLSMessage. If an entry cannot be read, is not a proposal in a PublicMessage, or has a proposal type that
+// this library does not know, the start of the next one is unknown, so the whole list is refused.
+//
+// The proposal decoder is registered by the group package, which the program must import.
+func SplitProposalMessages(data []byte) ([][]byte, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if proposalBodyDecoder == nil {
+		return nil, errors.New("framing: no proposal decoder registered, import the group package")
+	}
+	var messages [][]byte
+	for start := 0; start < len(data); {
+		n, err := proposalMessageLen(data[start:])
+		if err != nil {
+			return nil, fmt.Errorf("framing: proposal message %d: %w", len(messages), err)
+		}
+		end := start + n
+		// The capacity ends with the message, so an append to it cannot overwrite the next one.
+		messages = append(messages, data[start:end:end])
+		start = end
+	}
+	return messages, nil
+}
+
+// proposalMessageLen returns the length of the MLSMessage at the start of data, which must be a PublicMessage
+// carrying a proposal.
+func proposalMessageLen(data []byte) (int, error) {
+	r := tls.NewReader(data)
+	version, err := r.ReadUint16()
+	if err != nil {
+		return 0, fmt.Errorf("reading version: %w", err)
+	}
+	if keypackages.ProtocolVersion(version) != keypackages.MLS10 {
+		return 0, fmt.Errorf("%w: unsupported protocol version %d", ErrInvalidMessage, version)
+	}
+	wf, err := r.ReadUint16()
+	if err != nil {
+		return 0, fmt.Errorf("reading wire_format: %w", err)
+	}
+	if WireFormat(wf) != WireFormatPublicMessage {
+		return 0, fmt.Errorf("%w: got %d, want a PublicMessage", ErrInvalidWireFormat, wf)
+	}
+
+	if err := skipVLBytes(r); err != nil {
+		return 0, fmt.Errorf("reading group_id: %w", err)
+	}
+	if _, err := r.ReadUint64(); err != nil {
+		return 0, fmt.Errorf("reading epoch: %w", err)
+	}
+	sender, err := UnmarshalSender(r)
+	if err != nil {
+		return 0, fmt.Errorf("reading sender: %w", err)
+	}
+	if err := skipVLBytes(r); err != nil {
+		return 0, fmt.Errorf("reading authenticated_data: %w", err)
+	}
+	ct, err := r.ReadUint8()
+	if err != nil {
+		return 0, fmt.Errorf("reading content_type: %w", err)
+	}
+	if ContentType(ct) != ContentTypeProposal {
+		return 0, fmt.Errorf("%w: got %d, want a proposal", ErrInvalidContentType, ct)
+	}
+
+	body := r.BytesAfterPosition()
+	consumed, err := proposalBodyDecoder(body)
+	if err != nil {
+		return 0, fmt.Errorf("reading proposal: %w", err)
+	}
+	if consumed <= 0 || consumed > len(body) {
+		return 0, fmt.Errorf("%w: proposal of %d bytes with %d left", ErrInvalidMessage, consumed, len(body))
+	}
+	if isWrappedProposal(body[:consumed]) {
+		return 0, fmt.Errorf("%w: proposal with a length prefix that RFC 9420 does not have", ErrInvalidMessage)
+	}
+	r.Skip(consumed)
+
+	if err := skipVLBytes(r); err != nil {
+		return 0, fmt.Errorf("reading signature: %w", err)
+	}
+	// RFC 9420 §6.2: only a member sender has a membership_tag.
+	if sender.Type == SenderTypeMember {
+		if err := skipVLBytes(r); err != nil {
+			return 0, fmt.Errorf("reading membership_tag: %w", err)
+		}
+	}
+	return r.Position(), nil
+}
+
+// isWrappedProposal reports whether proposal is an Add or an Update whose KeyPackage or LeafNode is inside a vector.
+// The decoder accepts that encoding when the one of RFC 9420 §12.1 does not parse. In a list it is ambiguous: the
+// bytes of the next message can make a wrapped Update parse as a longer one without the wrapping.
+func isWrappedProposal(proposal []byte) bool {
+	r := tls.NewReader(proposal)
+	proposalType, err := r.ReadUint16()
+	if err != nil || (proposalType != 1 && proposalType != 2) { // add, update
+		return false
+	}
+	// Without the wrapping, fields follow the first vector: a KeyPackage starts with its version, which reads as an
+	// empty vector, and a LeafNode with its encryption key.
+	return skipVLBytes(r) == nil && r.Remaining() == 0
 }

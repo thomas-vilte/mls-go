@@ -26,6 +26,7 @@ jobs:
           - { pkg: group, target: FuzzProcessReceivedCommit }
           - { pkg: group, target: FuzzJoinFromWelcome }
           - { pkg: group, target: FuzzUnmarshalGroupState }
+          - { pkg: group, target: FuzzSplitProposalMessages }
           - { pkg: framing, target: FuzzUnmarshalPrivateMessage }
           - { pkg: framing, target: FuzzUnmarshalPublicMessage }
           - { pkg: framing, target: FuzzUnmarshalAuthenticatedContent }

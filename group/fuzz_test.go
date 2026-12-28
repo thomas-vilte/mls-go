@@ -1,6 +1,7 @@
 package group
 
 import (
+	"bytes"
 	"crypto/rand"
 	"testing"
 
@@ -74,5 +75,32 @@ func FuzzUnmarshalGroupState(f *testing.F) {
 			return
 		}
 		_, _ = UnmarshalGroupState(roundTrip)
+	})
+}
+
+// FuzzSplitProposalMessages checks that the messages of an accepted list are the list itself, and that
+// UnmarshalMLSMessage takes each of them.
+func FuzzSplitProposalMessages(f *testing.F) {
+	messages := splitTestMessages(f)
+	f.Add([]byte{})
+	f.Add(messages[1])
+	f.Add(bytes.Join(messages, nil))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		got, err := framing.SplitProposalMessages(data)
+		if err != nil {
+			if got != nil {
+				t.Fatalf("got %d messages with error %v", len(got), err)
+			}
+			return
+		}
+		if !bytes.Equal(bytes.Join(got, nil), data) {
+			t.Fatalf("the messages %x are not the list %x", got, data)
+		}
+		for i, message := range got {
+			if _, err := framing.UnmarshalMLSMessage(message); err != nil {
+				t.Fatalf("UnmarshalMLSMessage(message %d): %v", i, err)
+			}
+		}
 	})
 }

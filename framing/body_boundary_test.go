@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/thomas-vilte/mls-go/ciphersuite"
 	"github.com/thomas-vilte/mls-go/internal/tls"
 )
 
@@ -117,4 +118,79 @@ func tailScanInput(n int) []byte {
 		buf[p+3] = byte(v)
 	}
 	return buf
+}
+
+// TestSplitProposalMessagesChecksTheDecoder checks that SplitProposalMessages returns an error, and does not panic,
+// when no proposal decoder is registered or when the decoder returns an impossible length.
+func TestSplitProposalMessagesChecksTheDecoder(t *testing.T) {
+	previous := proposalBodyDecoder
+	t.Cleanup(func() { proposalBodyDecoder = previous })
+
+	body := []byte{0xAA, 0xBB, 0xCC}
+	message := NewMLSMessagePublic(&PublicMessage{
+		Content: FramedContent{
+			GroupID: []byte("group"),
+			Sender:  Sender{Type: SenderTypeExternal},
+			Body:    ProposalBody{Data: body},
+		},
+		Auth: FramedContentAuthData{Signature: ciphersuite.NewSignature([]byte("signature"))},
+	}).Marshal()
+	list := bytes.Repeat(message, 2)
+	returns := func(n int) rawBodyDecoder {
+		return func([]byte) (int, error) { return n, nil }
+	}
+
+	for _, tc := range []struct {
+		name    string
+		decoder rawBodyDecoder
+		wantOK  bool
+	}{
+		{"right length", returns(len(body)), true},
+		{"no decoder", nil, false},
+		{"zero", returns(0), false},
+		{"negative", returns(-1), false},
+		{"past the end", returns(len(list) + 1), false},
+		{"decoder error", func([]byte) (int, error) { return len(body), errors.New("test: invalid body") }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proposalBodyDecoder = tc.decoder
+			got, err := SplitProposalMessages(list)
+			if !tc.wantOK {
+				if err == nil || got != nil {
+					t.Fatalf("SplitProposalMessages = %x, %v, want an error and no messages", got, err)
+				}
+				return
+			}
+			if err != nil || len(got) != 2 || !bytes.Equal(got[0], message) || !bytes.Equal(got[1], message) {
+				t.Fatalf("SplitProposalMessages = %x, %v, want the message twice", got, err)
+			}
+		})
+	}
+}
+
+func TestSplitProposalMessagesRejectsTruncatedMemberMessage(t *testing.T) {
+	previous := proposalBodyDecoder
+	t.Cleanup(func() { proposalBodyDecoder = previous })
+
+	body := []byte{0, 3, 0, 0, 0, 1} // Remove leaf 1.
+	proposalBodyDecoder = func([]byte) (int, error) { return len(body), nil }
+	message := NewMLSMessagePublic(&PublicMessage{
+		Content: FramedContent{
+			GroupID: []byte("group"),
+			Sender:  Sender{Type: SenderTypeMember},
+			Body:    ProposalBody{Data: body},
+		},
+		Auth:          FramedContentAuthData{Signature: ciphersuite.NewSignature([]byte("signature"))},
+		MembershipTag: []byte("tag"),
+	}).Marshal()
+
+	for n := 1; n < len(message); n++ {
+		if got, err := SplitProposalMessages(message[:n]); err == nil || got != nil {
+			t.Fatalf("prefix of %d bytes: got %x, %v, want an error and no messages", n, got, err)
+		}
+	}
+	got, err := SplitProposalMessages(message)
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0], message) {
+		t.Fatalf("complete message: got %x, %v, want the original message", got, err)
+	}
 }
