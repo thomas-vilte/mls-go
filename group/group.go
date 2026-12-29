@@ -557,6 +557,7 @@ func NewGroup(
 		Credential:      keyPackage.LeafNode.Credential,
 		Capabilities:    leafCaps,
 		Lifetime:        keyPackageToTreeSyncLifetime(keyPackage.LeafNode.Lifetime),
+		Extensions:      keyPackageExtensionsToTreeSync(keyPackage.LeafNode.Extensions),
 		LeafNodeSource:  1, // key_package
 		Signature:       append([]byte(nil), keyPackage.LeafNode.Signature...),
 	}
@@ -835,6 +836,10 @@ func (g *Group) SelfUpdate(sigKey *ciphersuite.SignaturePrivateKey) (*Proposal, 
 		return nil, ErrOwnLeafNotFound
 	}
 	ld := currentLeaf.LeafData
+	leafExtensions, err := treeSyncExtensionsToKeyPackage(ld.Extensions)
+	if err != nil {
+		return nil, fmt.Errorf("reading the extensions of the own leaf: %w", err)
+	}
 
 	// Generate a fresh HPKE key pair for the new leaf.
 	newEncPriv, err := g.cipherSuite.Curve().GenerateKey(rand.Reader)
@@ -857,6 +862,7 @@ func (g *Group) SelfUpdate(sigKey *ciphersuite.SignaturePrivateKey) (*Proposal, 
 		Credential:      ld.Credential,
 		Capabilities:    ld.Capabilities,
 		Lifetime:        ld.Lifetime,
+		Extensions:      ld.Extensions,
 		LeafNodeSource:  2,
 	}
 
@@ -873,6 +879,7 @@ func (g *Group) SelfUpdate(sigKey *ciphersuite.SignaturePrivateKey) (*Proposal, 
 		Credential:        ld.Credential,
 		Capabilities:      treeSyncToKeyPackageCapabilities(ld.Capabilities),
 		Lifetime:          treeSyncToKeyPackageLifetime(ld.Lifetime),
+		Extensions:        leafExtensions,
 		Signature:         newLN.Signature,
 		LeafNodeSource:    2, // update per RFC §7.2
 	}
@@ -1385,12 +1392,14 @@ func (g *Group) createUpdatePath(
 		tree.Nodes[nodeIdx].ParentHash = ph
 	}
 
-	// The capabilities and the credential come from the own leaf in the tree, which an earlier Update
-	// may have changed.
+	// The capabilities, the extensions and the credential come from the own leaf in the tree, which an
+	// earlier Update may have changed.
 	var caps *treesync.LeafNodeCapabilities
+	var leafExtensions [][]byte
 	ownCredential := g.members[g.ownLeafIndex].Credential
 	if ownLeaf := g.ratchetTree.GetLeaf(senderLeafIdx); ownLeaf != nil && ownLeaf.LeafData != nil {
 		caps = ownLeaf.LeafData.Capabilities
+		leafExtensions = ownLeaf.LeafData.Clone().Extensions // the staged commit exposes them
 		if ownLeaf.LeafData.Credential != nil {
 			ownCredential = ownLeaf.LeafData.Credential
 		}
@@ -1434,6 +1443,7 @@ func (g *Group) createUpdatePath(
 		Credential:      ownCredential,
 		Capabilities:    caps,
 		Lifetime:        nil, // source=commit: Lifetime not included in TBS (RFC §7.2)
+		Extensions:      leafExtensions,
 		LeafNodeSource:  3,
 		ParentHash:      tree.Nodes[directPath[0]].ParentHash,
 	}
@@ -4268,6 +4278,30 @@ func keyPackageExtensionsToTreeSync(exts []keypackages.Extension) [][]byte {
 		out[i] = w.Bytes()
 	}
 	return out
+}
+
+// treeSyncExtensionsToKeyPackage is the inverse of keyPackageExtensionsToTreeSync.
+func treeSyncExtensionsToKeyPackage(exts [][]byte) ([]keypackages.Extension, error) {
+	if len(exts) == 0 {
+		return nil, nil
+	}
+	out := make([]keypackages.Extension, len(exts))
+	for i, raw := range exts {
+		r := tls.NewReader(raw)
+		extType, err := r.ReadUint16()
+		if err != nil {
+			return nil, fmt.Errorf("reading extension_type: %w", err)
+		}
+		data, err := r.ReadVLBytes()
+		if err != nil {
+			return nil, fmt.Errorf("reading extension_data: %w", err)
+		}
+		if r.Remaining() != 0 {
+			return nil, fmt.Errorf("%d bytes after extension 0x%04x", r.Remaining(), extType)
+		}
+		out[i] = keypackages.Extension{Type: mlsext.ExtensionType(extType), Data: data}
+	}
+	return out, nil
 }
 
 func treeSyncToKeyPackageCapabilities(caps *treesync.LeafNodeCapabilities) *keypackages.Capabilities {

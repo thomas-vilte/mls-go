@@ -1,6 +1,7 @@
 package group
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"errors"
@@ -146,6 +147,83 @@ func TestLeafNodeGREASEExtensionsNeedNotBeListed(t *testing.T) {
 			t.Errorf("treesync.ValidateLeafNode with unlisted extension 0x%04x: got %v, want error %v", tc.ext, err, tc.wantErr)
 		}
 	}
+}
+
+// TestLeafNodeExtensionsAreKept checks that a member keeps the extensions of its LeafNode when it creates a group,
+// when another member commits its Update, and when it sends a commit with an UpdatePath. NewGroup dropped them but
+// kept the signature that covers them, so nobody could join, and the other two replaced the leaf with one without
+// extensions.
+func TestLeafNodeExtensionsAreKept(t *testing.T) {
+	newUser := func(name string) *testUser {
+		u := newTestUser(t, name)
+		ln := u.kp.LeafNode
+		ln.Capabilities.Extensions = append(ln.Capabilities.Extensions, requiredTestExtension)
+		ln.Extensions = []keypackages.Extension{
+			{Type: requiredTestExtension, Data: []byte("data of " + name)},
+			{Type: 0x5A5A, Data: nil}, // GREASE
+		}
+		resignKeyPackage(t, u.kp, u.sigPriv)
+		return u
+	}
+	alice, bob := newUser("alice"), newUser("bob")
+	want := [][][]byte{
+		keyPackageExtensionsToTreeSync(alice.kp.LeafNode.Extensions),
+		keyPackageExtensionsToTreeSync(bob.kp.LeafNode.Extensions),
+	}
+
+	// Bob joins with a Welcome of a commit without a path, so alice's leaf is still the one of NewGroup.
+	groups := newGroupWithMembers(t, alice, bob)
+	aliceGroup, bobGroup := groups[0], groups[1]
+	check := func(when string, sources ...uint8) {
+		t.Helper()
+		for name, g := range map[string]*Group{"alice": aliceGroup, "bob": bobGroup} {
+			for i, wantExts := range want {
+				leaf := g.ratchetTree.GetLeaf(treesync.LeafIndex(i)).LeafData
+				if leaf.LeafNodeSource != sources[i] {
+					t.Fatalf("%s: leaf %d in the tree of %s has source %d, want %d", when, i, name, leaf.LeafNodeSource, sources[i])
+				}
+				if !slices.EqualFunc(leaf.Extensions, wantExts, bytes.Equal) {
+					t.Errorf("%s: leaf %d in the tree of %s has extensions %x, want %x", when, i, name, leaf.Extensions, wantExts)
+				}
+				if err := treesync.ValidateLeafNodeWithContext(leaf, g.cipherSuite, g.groupContext.GroupID.AsSlice(), uint32(i)); err != nil {
+					t.Errorf("%s: leaf %d in the tree of %s: %v", when, i, name, err)
+				}
+			}
+		}
+		if !bytes.Equal(aliceGroup.ratchetTree.TreeHash(), bobGroup.ratchetTree.TreeHash()) {
+			t.Errorf("%s: the trees of alice and bob differ", when)
+		}
+	}
+	const keyPackage, update, commit = 1, 2, 3
+	check("after joining", keyPackage, keyPackage)
+
+	_, pm := newSignedUpdateMessage(t, bobGroup, bob.sigPriv)
+	if err := aliceGroup.ProcessPublicMessage(pm); err != nil {
+		t.Fatalf("ProcessPublicMessage: %v", err)
+	}
+	sc, err := aliceGroup.Commit(alice.sigPriv, alice.sigPub, nil)
+	if err != nil {
+		t.Fatalf("Commit(alice): %v", err)
+	}
+	if err := bobGroup.ProcessReceivedCommit(sc.AuthenticatedContent(), 0, bobGroup.MyLeafEncryptionKey()); err != nil {
+		t.Fatalf("ProcessReceivedCommit(bob): %v", err)
+	}
+	if err := aliceGroup.MergeCommit(sc); err != nil {
+		t.Fatalf("MergeCommit(alice): %v", err)
+	}
+	check("after alice commits the Update of bob", commit, update)
+
+	sc, err = bobGroup.Commit(bob.sigPriv, bob.sigPub, nil)
+	if err != nil {
+		t.Fatalf("Commit(bob): %v", err)
+	}
+	if err := aliceGroup.ProcessReceivedCommit(sc.AuthenticatedContent(), 1, aliceGroup.MyLeafEncryptionKey()); err != nil {
+		t.Fatalf("ProcessReceivedCommit(alice): %v", err)
+	}
+	if err := bobGroup.MergeCommit(sc); err != nil {
+		t.Fatalf("MergeCommit(bob): %v", err)
+	}
+	check("after a commit of bob with a path", commit, commit)
 }
 
 // TestAddedMemberMustSupportTheCredentialTypesInUse checks that an Add whose LeafNode does not list
