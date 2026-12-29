@@ -226,6 +226,35 @@ func TestLeafNodeExtensionsAreKept(t *testing.T) {
 	check("after a commit of bob with a path", commit, commit)
 }
 
+// TestSelfUpdateRefusesMalformedLeafNodeExtensions checks that SelfUpdate returns an error, and does not replace the
+// pending key, when the own leaf has an extension that does not parse.
+func TestSelfUpdateRefusesMalformedLeafNodeExtensions(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{"truncated type", []byte{0xF0}, "reading extension_type"},
+		{"truncated data", []byte{0xF0, 0x01, 0x02, 0xAA}, "reading extension_data"},
+		{"trailing bytes", []byte{0xF0, 0x01, 0x00, 0xAA}, "1 bytes after extension 0xf001"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			alice := newTestUser(t, "alice")
+			g := newGroupWithMembers(t, alice)[0]
+			g.ratchetTree.GetLeaf(0).LeafData.Extensions = [][]byte{tt.raw}
+
+			_, err := g.SelfUpdate(alice.sigPriv)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("SelfUpdate: got error %v, want one with %q", err, tt.want)
+			}
+			if g.pendingUpdatePrivKey != nil {
+				t.Error("SelfUpdate stored a pending key")
+			}
+		})
+	}
+}
+
 // TestAddedMemberMustSupportTheCredentialTypesInUse checks that an Add whose LeafNode does not list
 // the credential type of a member is refused on receipt and when committing, and that a member that
 // the same list removes is not counted (RFC 9420 §7.3). The Add was accepted.
