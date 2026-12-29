@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixes
+
+- A member keeps the extensions of its LeafNode. `NewGroup` dropped the ones in the creator's key package but kept the signature that covers them, so nobody could join until the creator sent a commit with a path. `Group.SelfUpdate` and the commits with a path replaced the member's leaf with one without extensions. Key packages made with `keypackages.Generate` have no LeafNode extensions, so this only affects applications that add them.
+
 ## [v1.11.0] - 2026-12-27
 
 [v1.11.0]: https://github.com/thomas-vilte/mls-go/compare/v1.10.0...v1.11.0
