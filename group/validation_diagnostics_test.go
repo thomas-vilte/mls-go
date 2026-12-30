@@ -344,18 +344,12 @@ func TestUpdateProposalCredentialBindingAtReceipt(t *testing.T) {
 		var bobGroup *Group
 		var bob *testUser
 		aliceGroup, bobGroup, _, bob = newCredentialBindingTestGroups(t)
-		if mismatched {
-			leaf := bobGroup.ratchetTree.GetLeaf(treesync.LeafIndex(bobGroup.ownLeafIndex))
-			if leaf == nil || leaf.LeafData == nil {
-				t.Fatal("bob's own leaf is missing")
+		// SelfUpdate refuses to create the mismatched Update, so it is signed here.
+		update := newSignedUpdateWithLeaf(t, bobGroup, bob, func(leaf *treesync.LeafNodeData) {
+			if mismatched {
+				leaf.Credential = credentials.NewX509Credential([][]byte{newCredentialBindingTestCertificate(t, newCredentialBindingTestKey(t))})
 			}
-			// SelfUpdate copies the credential of the current leaf into the new LeafNode.
-			leaf.LeafData.Credential = credentials.NewX509Credential([][]byte{newCredentialBindingTestCertificate(t, newCredentialBindingTestKey(t))})
-		}
-		update, err := bobGroup.SelfUpdate(bob.sigPriv)
-		if err != nil {
-			t.Fatalf("SelfUpdate(bob): %v", err)
-		}
+		})
 		raw, err := bobGroup.SignProposalAsPublicMessage(update, bob.sigPriv)
 		if err != nil {
 			t.Fatalf("SignProposalAsPublicMessage(bob): %v", err)

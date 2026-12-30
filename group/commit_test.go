@@ -966,7 +966,7 @@ func newGroupWithMembers(t *testing.T, creator *testUser, members ...*testUser) 
 	if err != nil {
 		t.Fatalf("NewGroupIDRandom: %v", err)
 	}
-	g, err := NewGroup(gid, ciphersuite.MLS128DHKEMP256, creator.kp, creator.priv)
+	g, err := NewGroup(gid, creator.kp.CipherSuite, creator.kp, creator.priv)
 	if err != nil {
 		t.Fatalf("NewGroup: %v", err)
 	}

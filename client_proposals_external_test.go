@@ -3,6 +3,7 @@ package mls_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -23,12 +24,12 @@ var repeatedProposalsCS = ciphersuite.MLS128DHKEMX25519
 
 // newThreeMemberGroup creates a group of three members in a common epoch.
 // Indexes: 0 committer (alice), 1 proposer (bob), 2 removed (carol).
-func newThreeMemberGroup(t *testing.T) (members []*mls.Client, groupID []byte) {
+func newThreeMemberGroup(t *testing.T, opts ...mls.ClientOption) (members []*mls.Client, groupID []byte) {
 	t.Helper()
 	ctx := context.Background()
 	clients := make([]*mls.Client, 3)
 	for i := range clients {
-		c, err := mls.NewClient([]byte(fmt.Sprintf("member-%d", i)), repeatedProposalsCS)
+		c, err := mls.NewClient([]byte(fmt.Sprintf("member-%d", i)), repeatedProposalsCS, opts...)
 		if err != nil {
 			t.Fatalf("NewClient(%d): %v", i, err)
 		}
@@ -303,5 +304,42 @@ func TestProposerProcessesCommitReferencingOwnProposal(t *testing.T) {
 	}
 	if got := memberCount(t, proposer, groupID); got != 2 {
 		t.Fatalf("members after the commit = %d, want 2", got)
+	}
+}
+
+// switchPolicy is a ProposalPolicy that rejects every proposal while reject is set.
+type switchPolicy struct{ reject bool }
+
+func (p *switchPolicy) ReviewProposal(context.Context, mls.GroupSnapshot, mls.ReviewableProposal) error {
+	if p.reject {
+		return errors.New("rejected by the policy")
+	}
+	return nil
+}
+
+// TestRejectedEchoKeepsTheOwnProposal checks that a policy that rejects the copy of an own proposal that comes back
+// does not withdraw the proposal, which the other members already have and can commit by reference.
+func TestRejectedEchoKeepsTheOwnProposal(t *testing.T) {
+	ctx := context.Background()
+	policy := &switchPolicy{}
+	clients, gid := newThreeMemberGroup(t, mls.WithProposalPolicy(policy), mls.WithCacheStrategy(mls.CacheAlways))
+	msg := removeCarolProposal(t, clients, gid)
+	policy.reject = true
+	if err := clients[1].ProcessPublicMessage(ctx, gid, msg); err == nil {
+		t.Fatal("SETUP: the policy did not see the copy")
+	}
+	policy.reject = false
+	if err := clients[0].ProcessPublicMessage(ctx, gid, msg); err != nil {
+		t.Fatalf("ProcessPublicMessage: %v", err)
+	}
+	commit, _, err := clients[0].CommitPendingProposals(ctx, gid)
+	if err != nil {
+		t.Fatalf("CommitPendingProposals: %v", err)
+	}
+	if err := clients[1].ProcessCommit(ctx, gid, commit); err != nil {
+		t.Fatalf("ProcessCommit of the own proposal: %v", err)
+	}
+	if n := memberCount(t, clients[1], gid); n != 2 {
+		t.Fatalf("members = %d, want 2", n)
 	}
 }
