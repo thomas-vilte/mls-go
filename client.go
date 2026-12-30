@@ -1234,6 +1234,7 @@ func (c *Client) ProcessPublicMessage(ctx context.Context, groupID, messageBytes
 			return err
 		}
 	}
+	stored := len(g.Proposals().Proposals)
 	if err := g.ProcessPublicMessageWithContext(ctx, pubMsg); err != nil {
 		if errors.Is(err, group.ErrRemovedFromGroup) {
 			return c.removedFromGroup(ctx, groupID, entry, g, oldEpoch)
@@ -1247,12 +1248,16 @@ func (c *Client) ProcessPublicMessage(ctx context.Context, groupID, messageBytes
 			return reviewErr
 		}
 		if err := c.reviewProposal(ctx, g, reviewable); err != nil {
-			acForRef := &framing.AuthenticatedContent{
-				WireFormat: framing.WireFormatPublicMessage,
-				Content:    pubMsg.Content,
-				Auth:       pubMsg.Auth,
+			// A copy of a proposal that was already stored, as the ones that this client sends come back, was
+			// not stored again, so there is nothing to undo.
+			if len(g.Proposals().Proposals) > stored {
+				acForRef := &framing.AuthenticatedContent{
+					WireFormat: framing.WireFormatPublicMessage,
+					Content:    pubMsg.Content,
+					Auth:       pubMsg.Auth,
+				}
+				g.RevokeProposal(group.ComputeProposalRef(acForRef.Marshal(), g.CipherSuite()))
 			}
-			g.RevokeProposal(group.ComputeProposalRef(acForRef.Marshal(), g.CipherSuite()))
 			return fmt.Errorf("proposal policy rejected received proposal: %w", err)
 		}
 	}

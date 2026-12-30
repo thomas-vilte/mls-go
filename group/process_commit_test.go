@@ -529,89 +529,406 @@ func TestStagedCommitOnReloadedGroup(t *testing.T) {
 	}
 }
 
-// TestUpdateMember_Valid verifies that UpdateMember generates a valid proposal
-func TestUpdateMember_Valid(t *testing.T) {
-	aliceGroup, _, alicePriv, _ := setupTwoMemberGroup(t)
-
-	// Save the original encryption key
-	oldLeaf := aliceGroup.ratchetTree.GetLeaf(treesync.LeafIndex(aliceGroup.ownLeafIndex))
-	if oldLeaf == nil || oldLeaf.LeafData == nil {
-		t.Fatal("Own leaf not found")
-	}
-	oldEncryptionKey := make([]byte, len(oldLeaf.LeafData.EncryptionKey))
-	copy(oldEncryptionKey, oldLeaf.LeafData.EncryptionKey)
-
-	// Generate new LeafNode
-	newEncryptionKey := make([]byte, len(oldEncryptionKey))
-	if _, err := rand.Read(newEncryptionKey); err != nil {
-		t.Fatalf("Generating random key: %v", err)
-	}
-
-	newLeafNode := &treesync.LeafNodeData{
-		EncryptionKey: newEncryptionKey,
-		SignatureKey:  oldLeaf.LeafData.SignatureKey,
-		Credential:    oldLeaf.LeafData.Credential,
-		Capabilities:  oldLeaf.LeafData.Capabilities,
-		Lifetime:      oldLeaf.LeafData.Lifetime,
-	}
-
-	// Create Update proposal
-	updateProposal, err := aliceGroup.UpdateMember(newLeafNode, alicePriv)
+// newLeafForUpdate returns a LeafNode for an Update of the member of g, with a new encryption key and the signature
+// key of signer, and the private keys of both.
+func newLeafForUpdate(t *testing.T, g *Group, signer *keypackages.KeyPackagePrivateKeys) (*treesync.LeafNodeData, *keypackages.KeyPackagePrivateKeys) {
+	t.Helper()
+	encKey, err := g.cipherSuite.Curve().GenerateKey(rand.Reader)
 	if err != nil {
-		t.Fatalf("UpdateMember failed: %v", err)
+		t.Fatalf("GenerateKey: %v", err)
 	}
-
-	// Verify that the proposal was created
-	if updateProposal == nil {
-		t.Fatal("UpdateMember should return non-nil proposal")
+	current := g.ratchetTree.GetLeaf(treesync.LeafIndex(g.ownLeafIndex)).LeafData
+	leaf := &treesync.LeafNodeData{
+		EncryptionKey:   encKey.PublicKey().Bytes(),
+		SignatureKeyRaw: signer.GetSignaturePrivateKey().PublicKey().AsSlice(),
+		Credential:      current.Credential,
+		Capabilities:    current.Capabilities,
 	}
-
-	if updateProposal.Type != ProposalTypeUpdate {
-		t.Errorf("Proposal type should be Update (%d), got %d", ProposalTypeUpdate, updateProposal.Type)
-	}
-
-	if updateProposal.Update == nil {
-		t.Fatal("Update proposal body should not be nil")
-	}
-
-	// Verify that the encryption key changed
-	if bytes.Equal(oldLeaf.LeafData.EncryptionKey, updateProposal.Update.LeafNode.EncryptionKey) {
-		t.Error("UpdateMember should generate new encryption key")
-	}
-
-	// Verify that the proposal was stored
-	if aliceGroup.proposals == nil || len(aliceGroup.proposals.Proposals) == 0 {
-		t.Error("Update proposal should be stored in proposal store")
+	return leaf, &keypackages.KeyPackagePrivateKeys{
+		EncryptionKey:       encKey,
+		SignatureKey:        signer.SignatureKey,
+		Ed25519SignatureKey: signer.Ed25519SignatureKey,
 	}
 }
 
-// TestUpdateMember_NilCredential verifies that UpdateMember fails with nil credential
-func TestUpdateMember_NilCredential(t *testing.T) {
-	aliceGroup, _, _, _ := setupTwoMemberGroup(t)
+// signedProposalMessage returns the proposal of the member of g as the other members receive it.
+func signedProposalMessage(t *testing.T, g *Group, p *Proposal, sig *ciphersuite.SignaturePrivateKey) *framing.PublicMessage {
+	t.Helper()
+	raw, err := g.SignProposalAsPublicMessage(p, sig)
+	if err != nil {
+		t.Fatalf("SignProposalAsPublicMessage: %v", err)
+	}
+	msg, err := framing.UnmarshalMLSMessage(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalMLSMessage: %v", err)
+	}
+	pm, ok := msg.AsPublic()
+	if !ok {
+		t.Fatal("the proposal is not a PublicMessage")
+	}
+	return pm
+}
 
-	// Try UpdateMember with nil LeafNode
-	_, err := aliceGroup.UpdateMember(nil, nil)
-	if err == nil {
-		t.Error("UpdateMember should fail with nil LeafNode")
+// TestUpdateMember checks that another member can commit the Update of UpdateMember, with the same signature key or
+// a new one, and that its sender processes that commit, also after saving and loading its state, and goes on with
+// the new keys. The proposal had no signature, so nobody could parse it, and the sender lost the private key.
+func TestUpdateMember(t *testing.T) {
+	for _, cs := range []ciphersuite.CipherSuite{
+		ciphersuite.MLS128DHKEMX25519, ciphersuite.MLS128DHKEMP256, ciphersuite.MLS256DHKEMP521AES256GCM,
+	} {
+		for _, newSigner := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v/new_signer=%v", cs, newSigner), func(t *testing.T) {
+				newUser := func(name string) *testUser {
+					kp, priv, sig := newKeyPackageForSuite(t, name, cs)
+					return &testUser{kp: kp, priv: priv, sigPriv: sig, sigPub: sig.PublicKey()}
+				}
+				alice, bob := newUser("alice"), newUser("bob")
+				groups := newGroupWithMembers(t, alice, bob)
+				aliceGroup, bobGroup := groups[0], groups[1]
+				signer := bob
+				if newSigner {
+					signer = newUser("bob")
+				}
+
+				leaf, priv := newLeafForUpdate(t, bobGroup, signer.priv)
+				given := leaf.Marshal()
+				update, err := bobGroup.UpdateMember(leaf, priv)
+				if err != nil {
+					t.Fatalf("UpdateMember: %v", err)
+				}
+				if !bytes.Equal(leaf.Marshal(), given) {
+					t.Error("UpdateMember changed the LeafNode of the caller")
+				}
+				// The new signature key is not in use yet, so the current one signs the message.
+				pm := signedProposalMessage(t, bobGroup, update, bob.sigPriv)
+
+				bobGroup = roundTripState(t, bobGroup)
+				if err := aliceGroup.ProcessPublicMessage(pm); err != nil {
+					t.Fatalf("ProcessPublicMessage(alice): %v", err)
+				}
+
+				sc, err := aliceGroup.Commit(alice.sigPriv, alice.sigPub, nil)
+				if err != nil {
+					t.Fatalf("Commit(alice): %v", err)
+				}
+				err = bobGroup.ProcessReceivedCommit(withFlippedConfirmationTag(sc.AuthenticatedContent()), 0, bobGroup.MyLeafEncryptionKey())
+				if !errors.Is(err, ErrConfirmationTagMismatch) {
+					t.Fatalf("tampered commit: got error %v, want ErrConfirmationTagMismatch", err)
+				}
+				if err := bobGroup.ProcessReceivedCommit(sc.AuthenticatedContent(), 0, bobGroup.MyLeafEncryptionKey()); err != nil {
+					t.Fatalf("ProcessReceivedCommit(bob): %v", err)
+				}
+				if err := aliceGroup.MergeCommit(sc); err != nil {
+					t.Fatalf("MergeCommit(alice): %v", err)
+				}
+				assertSameEpochSecrets(t, aliceGroup, bobGroup)
+				if !bytes.Equal(bobGroup.MyLeafEncryptionKey(), priv.EncryptionKey.Bytes()) {
+					t.Error("bob does not use the encryption key of the Update")
+				}
+				if got := aliceGroup.GetTreeLeaf(1).LeafData.SigKeyBytes(); !bytes.Equal(got, signer.sigPub.AsSlice()) {
+					t.Errorf("alice has the signature key %x for bob, want %x", got, signer.sigPub.AsSlice())
+				}
+
+				// The next epochs use the new keys: alice encrypts to bob's leaf, and bob signs a commit and a message.
+				if sc, err = aliceGroup.Commit(alice.sigPriv, alice.sigPub, nil); err != nil {
+					t.Fatalf("second Commit(alice): %v", err)
+				}
+				if err := bobGroup.ProcessReceivedCommit(sc.AuthenticatedContent(), 0, bobGroup.MyLeafEncryptionKey()); err != nil {
+					t.Fatalf("second ProcessReceivedCommit(bob): %v", err)
+				}
+				if err := aliceGroup.MergeCommit(sc); err != nil {
+					t.Fatalf("second MergeCommit(alice): %v", err)
+				}
+				if sc, err = bobGroup.Commit(signer.sigPriv, signer.sigPub, nil); err != nil {
+					t.Fatalf("Commit(bob): %v", err)
+				}
+				if err := aliceGroup.ProcessReceivedCommit(sc.AuthenticatedContent(), 1, aliceGroup.MyLeafEncryptionKey()); err != nil {
+					t.Fatalf("ProcessReceivedCommit(alice): %v", err)
+				}
+				if err := bobGroup.MergeCommit(sc); err != nil {
+					t.Fatalf("MergeCommit(bob): %v", err)
+				}
+				assertSameEpochSecrets(t, aliceGroup, bobGroup)
+				msg, err := bobGroup.SendMessage([]byte("hello"), signer.sigPriv)
+				if err != nil {
+					t.Fatalf("SendMessage(bob): %v", err)
+				}
+				if got, err := aliceGroup.ReceiveMessage(msg, 1); err != nil || string(got) != "hello" {
+					t.Fatalf("ReceiveMessage(alice) = %q, %v", got, err)
+				}
+			})
+		}
+	}
+}
+
+// TestUpdateMemberRefusesInvalidInput checks that UpdateMember refuses keys that do not belong to the LeafNode and a
+// LeafNode that the other members would refuse, and that the group does not change then.
+func TestUpdateMemberRefusesInvalidInput(t *testing.T) {
+	alice, bob := newTestUser(t, "alice"), newTestUser(t, "bob")
+	bobGroup := newGroupWithMembers(t, alice, bob)[1]
+	type privateKeys = keypackages.KeyPackagePrivateKeys
+	tests := []struct {
+		name string
+		edit func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys)
+		want error // nil accepts any error
+	}{
+		{"nil leaf", func(_ *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			return nil, priv
+		}, ErrNilLeafNode},
+		{"nil private keys", func(leaf *treesync.LeafNodeData, _ *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			return leaf, nil
+		}, nil},
+		{"no signature key", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			priv.SignatureKey = nil
+			return leaf, priv
+		}, nil},
+		{"empty Ed25519 key", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			priv.Ed25519SignatureKey = []byte{}
+			return leaf, priv
+		}, nil},
+		{"short Ed25519 key", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			priv.Ed25519SignatureKey = []byte{1}
+			return leaf, priv
+		}, nil},
+		{"signature key of another leaf", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			priv.SignatureKey = alice.priv.SignatureKey
+			return leaf, priv
+		}, ErrInvalidProposal},
+		{"no encryption key", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			priv.EncryptionKey = nil
+			return leaf, priv
+		}, ErrInvalidProposal},
+		{"encryption key of another leaf", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			priv.EncryptionKey = alice.priv.EncryptionKey
+			return leaf, priv
+		}, ErrInvalidProposal},
+		{"same encryption key as before", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			leaf.EncryptionKey, priv.EncryptionKey = bob.kp.LeafNode.EncryptionKey, bob.priv.EncryptionKey
+			return leaf, priv
+		}, ErrInvalidProposal},
+		{"extension that does not parse", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			leaf.Extensions = [][]byte{{0xF0}}
+			return leaf, priv
+		}, ErrInvalidProposal},
+		{"extension not in the capabilities", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			leaf.Extensions = [][]byte{{0xF0, 0x01, 0x00}}
+			return leaf, priv
+		}, ErrInvalidProposal},
+		{"no capabilities", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			leaf.Capabilities = nil
+			return leaf, priv
+		}, ErrInvalidProposal},
+		{"no credential", func(leaf *treesync.LeafNodeData, priv *privateKeys) (*treesync.LeafNodeData, *privateKeys) {
+			leaf.Credential = nil
+			return leaf, priv
+		}, ErrInvalidProposal},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			update, err := bobGroup.UpdateMember(tt.edit(newLeafForUpdate(t, bobGroup, bob.priv)))
+			if err == nil || update != nil || (tt.want != nil && !errors.Is(err, tt.want)) {
+				t.Errorf("UpdateMember = %v, %v; want the error %v", update, err, tt.want)
+			}
+			if n := len(bobGroup.proposals.Proposals); n != 0 || bobGroup.pendingUpdatePrivKey != nil {
+				t.Fatalf("the refused Update left %d proposals and a pending key of %d bytes", n, len(bobGroup.pendingUpdatePrivKey))
+			}
+		})
 	}
 
-	// Create valid LeafNode but with nil private keys
-	leaf := aliceGroup.ratchetTree.GetLeaf(treesync.LeafIndex(aliceGroup.ownLeafIndex))
-	if leaf == nil || leaf.LeafData == nil {
-		t.Fatal("Own leaf not found")
+	if _, err := bobGroup.SelfUpdate(alice.sigPriv); !errors.Is(err, ErrInvalidProposal) {
+		t.Errorf("SelfUpdate with the signature key of another member: got error %v, want ErrInvalidProposal", err)
+	}
+}
+
+// TestUpdateMemberCopiesTheCredential checks that the caller can reuse the buffers of the credential it passed.
+func TestUpdateMemberCopiesTheCredential(t *testing.T) {
+	bob := newTestUser(t, "bob")
+	groups := newGroupWithMembers(t, newTestUser(t, "alice"), bob)
+	leaf, priv := newLeafForUpdate(t, groups[1], bob.priv)
+	identity := []byte("bob")
+	leaf.Credential = credentials.NewBasicCredential(identity)
+	update, err := groups[1].UpdateMember(leaf, priv)
+	if err != nil {
+		t.Fatalf("UpdateMember: %v", err)
+	}
+	copy(identity, "xxx")
+	if err := groups[0].ProcessPublicMessage(signedProposalMessage(t, groups[1], update, bob.sigPriv)); err != nil {
+		t.Errorf("ProcessPublicMessage after changing the buffer of the caller: %v", err)
+	}
+}
+
+// TestUpdateMemberMayDropACapabilityNoLongerRequired checks that an Update can drop the support of an extension that
+// the group requires when the same commit stops requiring it. Only the commit can tell (RFC 9420 §12.1.7).
+func TestUpdateMemberMayDropACapabilityNoLongerRequired(t *testing.T) {
+	alice := newTestUserWithExtension(t, "alice", requiredTestExtension)
+	bob := newTestUserWithExtension(t, "bob", requiredTestExtension)
+	groups := newGroupWithMembers(t, alice, bob)
+	aliceGroup, bobGroup := groups[0], groups[1]
+	commit := func(gce *Proposal) {
+		t.Helper()
+		aliceGroup.proposals.AddProposal(gce, 0)
+		sc, err := aliceGroup.Commit(alice.sigPriv, alice.sigPub, nil)
+		if err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		if err := bobGroup.ProcessReceivedCommit(sc.AuthenticatedContent(), 0, bobGroup.MyLeafEncryptionKey()); err != nil {
+			t.Fatalf("ProcessReceivedCommit: %v", err)
+		}
+		if err := aliceGroup.MergeCommit(sc); err != nil {
+			t.Fatalf("MergeCommit: %v", err)
+		}
+	}
+	commit(requireExtension(requiredTestExtension))
+
+	leaf, priv := newLeafForUpdate(t, bobGroup, bob.priv)
+	leaf.Capabilities = toTreeSyncCapabilities(newTestUser(t, "bob").kp.LeafNode.Capabilities)
+	update, err := bobGroup.UpdateMember(leaf, priv)
+	if err != nil {
+		t.Fatalf("UpdateMember: %v", err)
+	}
+	if err := aliceGroup.ProcessPublicMessage(signedProposalMessage(t, bobGroup, update, bob.sigPriv)); err != nil {
+		t.Fatalf("ProcessPublicMessage: %v", err)
+	}
+	commit(NewGroupContextExtensionsProposal(nil))
+	assertSameEpochSecrets(t, aliceGroup, bobGroup)
+}
+
+// TestRevokeOneOfTwoSignaturesOfAnUpdate checks that revoking one of the references of an Update that was signed
+// twice, which ECDSA signs differently each time, keeps the key while the other one can still be committed.
+func TestRevokeOneOfTwoSignaturesOfAnUpdate(t *testing.T) {
+	bob := newTestUser(t, "bob")
+	g := newGroupWithMembers(t, newTestUser(t, "alice"), bob)[1]
+	update, first := newSignedUpdateMessage(t, g, bob.sigPriv)
+	second := signedProposalMessage(t, g, update, bob.sigPriv)
+	if err := g.ProcessPublicMessage(first); err != nil {
+		t.Fatalf("ProcessPublicMessage: %v", err)
+	}
+	if !g.RevokeProposal(publicMessageProposalRef(second, g.cipherSuite)) {
+		t.Fatal("RevokeProposal did not find the second reference")
+	}
+	if g.pendingUpdatePrivKey == nil {
+		t.Fatal("revoking one reference erased the key that the other one needs")
+	}
+	if !g.RevokeProposal(publicMessageProposalRef(first, g.cipherSuite)) {
+		t.Fatal("RevokeProposal did not find the first reference")
+	}
+	if g.pendingUpdatePrivKey != nil {
+		t.Error("the key is still there after revoking both references")
+	}
+}
+
+// TestRevokeAProposalByAnyOfItsReferences checks that a proposal that was signed twice is withdrawn by the reference
+// of either signature, that two equal proposals with one reference are withdrawn together, and that a revoked Update
+// that comes back from the delivery service does not block the next one.
+func TestRevokeAProposalByAnyOfItsReferences(t *testing.T) {
+	for i, name := range []string{"first", "second"} {
+		t.Run(name, func(t *testing.T) {
+			bob := newTestUser(t, "bob")
+			g := newGroupWithMembers(t, newTestUser(t, "alice"), bob)[1]
+			update, first := newSignedUpdateMessage(t, g, bob.sigPriv)
+			messages := []*framing.PublicMessage{first, signedProposalMessage(t, g, update, bob.sigPriv)}
+			if !g.RevokeProposal(publicMessageProposalRef(messages[i], g.cipherSuite)) {
+				t.Fatal("RevokeProposal did not find the proposal")
+			}
+			if len(g.proposals.Proposals) != 0 || len(g.proposalByRef) != 0 || g.pendingUpdatePrivKey != nil {
+				t.Fatal("the revoked Update is still stored")
+			}
+			if err := g.ProcessPublicMessage(messages[i]); err != nil {
+				t.Fatalf("ProcessPublicMessage: %v", err)
+			}
+			if _, err := g.SelfUpdate(bob.sigPriv); err != nil {
+				t.Errorf("SelfUpdate after the revoked one came back: %v", err)
+			}
+		})
+	}
+	t.Run("equal proposals", func(t *testing.T) {
+		g, sig := newGroupForSuite(t, ciphersuite.MLS128DHKEMX25519) // Ed25519 signs them equally
+		var ref []byte
+		for range 2 {
+			p := NewGroupContextExtensionsProposal(nil)
+			g.proposals.AddProposal(p, g.ownLeafIndex)
+			ref = publicMessageProposalRef(signedProposalMessage(t, g, p, sig), g.cipherSuite)
+		}
+		if !g.RevokeProposal(ref) || len(g.proposals.Proposals) != 0 {
+			t.Errorf("%d copies are left after revoking their reference", len(g.proposals.Proposals))
+		}
+	})
+}
+
+// TestOnePendingUpdate checks that a second Update is refused while there is one pending, because it would replace
+// the key that the first one needs, and that revoking the first one erases its key and allows another.
+func TestOnePendingUpdate(t *testing.T) {
+	bob := newTestUser(t, "bob")
+	g := newGroupWithMembers(t, newTestUser(t, "alice"), bob)[1]
+	update, pm := newSignedUpdateMessage(t, g, bob.sigPriv)
+	key := g.pendingUpdatePrivKey
+	before := bytes.Clone(key)
+
+	if _, err := g.SelfUpdate(bob.sigPriv); !errors.Is(err, ErrPendingProposals) {
+		t.Errorf("second SelfUpdate: got error %v, want ErrPendingProposals", err)
+	}
+	if _, err := g.UpdateMember(newLeafForUpdate(t, g, bob.priv)); !errors.Is(err, ErrPendingProposals) {
+		t.Errorf("UpdateMember after SelfUpdate: got error %v, want ErrPendingProposals", err)
+	}
+	if len(g.proposals.Proposals) != 1 || g.proposals.Proposals[0].Proposal != update || !bytes.Equal(g.pendingUpdatePrivKey, before) {
+		t.Fatal("a refused Update changed the pending one")
 	}
 
-	newLeafNode := &treesync.LeafNodeData{
-		EncryptionKey: leaf.LeafData.EncryptionKey,
-		SignatureKey:  leaf.LeafData.SignatureKey,
-		Credential:    leaf.LeafData.Credential,
-		Capabilities:  leaf.LeafData.Capabilities,
-		Lifetime:      leaf.LeafData.Lifetime,
+	if g.RevokeProposal(nil) {
+		t.Error("RevokeProposal removed a proposal without a ProposalRef")
+	}
+	if !g.RevokeProposal(publicMessageProposalRef(pm, g.cipherSuite)) {
+		t.Fatal("RevokeProposal did not find the own Update")
+	}
+	if len(g.proposals.Proposals) != 0 || len(g.proposalByRef) != 0 || g.pendingUpdatePrivKey != nil {
+		t.Error("the revoked Update is still stored")
+	}
+	if !bytes.Equal(key, make([]byte, len(key))) {
+		t.Error("the key of the revoked Update was not erased")
+	}
+	if _, err := g.SelfUpdate(bob.sigPriv); err != nil {
+		t.Errorf("SelfUpdate after revoking the first one: %v", err)
+	}
+}
+
+// TestCommitWithoutTheOwnUpdateErasesItsKey checks that a commit that leaves out the own Update, here one with the
+// Update of another member, keeps the leaf key and erases the pending one, and that a refused commit does not.
+func TestCommitWithoutTheOwnUpdateErasesItsKey(t *testing.T) {
+	m := newUpdateProposalTestMembers(t)
+	if _, err := m.bobGroup.SelfUpdate(m.bob.sigPriv); err != nil {
+		t.Fatalf("SelfUpdate(bob): %v", err)
+	}
+	_, pm := newSignedUpdateMessage(t, m.charlieGroup, m.charlie.sigPriv)
+	for _, g := range []*Group{m.aliceGroup, m.bobGroup} {
+		if err := g.ProcessPublicMessage(pm); err != nil {
+			t.Fatalf("ProcessPublicMessage: %v", err)
+		}
+	}
+	sc, err := m.aliceGroup.Commit(m.alice.sigPriv, m.alice.sigPub, nil)
+	if err != nil {
+		t.Fatalf("Commit(alice): %v", err)
 	}
 
-	_, err = aliceGroup.UpdateMember(newLeafNode, nil)
-	if err == nil {
-		t.Error("UpdateMember should fail with nil private keys")
+	key, leafKey := m.bobGroup.pendingUpdatePrivKey, bytes.Clone(m.bobGroup.MyLeafEncryptionKey())
+	before := bytes.Clone(key)
+	err = m.bobGroup.ProcessReceivedCommit(withFlippedConfirmationTag(sc.AuthenticatedContent()), 0, m.bobGroup.MyLeafEncryptionKey())
+	if !errors.Is(err, ErrConfirmationTagMismatch) {
+		t.Fatalf("tampered commit: got error %v, want ErrConfirmationTagMismatch", err)
+	}
+	if !bytes.Equal(m.bobGroup.pendingUpdatePrivKey, before) {
+		t.Fatal("a refused commit changed the pending key")
+	}
+	if err := m.bobGroup.ProcessReceivedCommit(sc.AuthenticatedContent(), 0, m.bobGroup.MyLeafEncryptionKey()); err != nil {
+		t.Fatalf("ProcessReceivedCommit(bob): %v", err)
+	}
+	if m.bobGroup.pendingUpdatePrivKey != nil || !bytes.Equal(key, make([]byte, len(key))) {
+		t.Error("the key of the Update that was left out was not erased")
+	}
+	if !bytes.Equal(m.bobGroup.MyLeafEncryptionKey(), leafKey) {
+		t.Error("the commit replaced the leaf key of bob, who was not updated")
+	}
+	if _, err := m.bobGroup.SelfUpdate(m.bob.sigPriv); err != nil {
+		t.Errorf("SelfUpdate in the new epoch: %v", err)
 	}
 }
 
@@ -744,23 +1061,6 @@ func TestValidateAddProposal_DuplicateKey(t *testing.T) {
 		t.Fatal("AddMember should fail for duplicate InitKey")
 	} else if !errors.Is(err, ErrInvalidProposal) {
 		t.Fatalf("AddMember error = %v, want ErrInvalidProposal", err)
-	}
-}
-
-// TestValidateUpdateProposal_InvalidLeafNode verifies that UpdateProposal with invalid LeafNode fails
-func TestValidateUpdateProposal_InvalidLeafNode(t *testing.T) {
-	aliceGroup, _, _, _ := setupTwoMemberGroup(t)
-
-	// Create UpdateProposal with empty LeafNode (without EncryptionKey)
-	invalidLeafNode := &treesync.LeafNodeData{
-		EncryptionKey: nil, // This should be invalid
-		SignatureKey:  nil,
-		Credential:    nil,
-	}
-
-	_, err := aliceGroup.UpdateMember(invalidLeafNode, nil)
-	if err == nil {
-		t.Error("UpdateMember should fail with invalid LeafNode (nil EncryptionKey)")
 	}
 }
 

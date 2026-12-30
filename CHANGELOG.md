@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Fixes
 
 - A member keeps the extensions of its LeafNode. `NewGroup` dropped the ones in the creator's key package but kept the signature that covers them, so nobody could join until the creator sent a commit with a path. `Group.SelfUpdate` and the commits with a path replaced the member's leaf with one without extensions. Key packages made with `keypackages.Generate` have no LeafNode extensions, so this only affects applications that add them.
+- `Group.UpdateMember` works, also to change the signature key. It returned an incomplete proposal that the other members refused, and it did not keep the new private key, so its sender could not process a commit that applied it. It now needs the encryption private key of the new `LeafNode` in the private keys, makes the checks that are made on a received Update, and does not modify the one of the caller.
+- `Group.SelfUpdate` and `Group.UpdateMember` return `ErrPendingProposals` while the member has a pending Update. A second `SelfUpdate` in the same epoch replaced the private key of the first one, which another member could still commit. `SelfUpdate` also refuses a key that is not the signature key of the member's leaf.
+- `Group.RevokeProposal` and `Client.RevokeProposals` find a proposal of the member itself by its `ProposalRef`. An empty reference no longer removes a proposal without one. The private key of an Update that is revoked, or left out of a commit, is erased.
 
 ## [v1.11.0] - 2026-12-27
 

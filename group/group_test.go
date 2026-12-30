@@ -425,36 +425,6 @@ func TestClearProposals_ZeroesPendingUpdatePrivKey(t *testing.T) {
 	}
 }
 
-func TestSelfUpdate_ZeroesReplacedPendingUpdatePrivKey(t *testing.T) {
-	t.Parallel()
-
-	group, _, kpPrivKeys, _ := setupTwoMemberGroup(t)
-	sigPriv := ciphersuite.NewSignaturePrivateKey(kpPrivKeys.SignatureKey)
-
-	if _, err := group.SelfUpdate(sigPriv); err != nil {
-		t.Fatalf("first SelfUpdate failed: %v", err)
-	}
-	if len(group.pendingUpdatePrivKey) == 0 {
-		t.Fatal("pendingUpdatePrivKey should be populated after first SelfUpdate")
-	}
-	oldBacking := group.pendingUpdatePrivKey
-
-	if _, err := group.SelfUpdate(sigPriv); err != nil {
-		t.Fatalf("second SelfUpdate failed: %v", err)
-	}
-	if len(group.pendingUpdatePrivKey) == 0 {
-		t.Fatal("pendingUpdatePrivKey should be populated after second SelfUpdate")
-	}
-	if &group.pendingUpdatePrivKey[0] == &oldBacking[0] {
-		t.Fatal("pendingUpdatePrivKey should be replaced with a new backing slice")
-	}
-	for i, b := range oldBacking {
-		if b != 0 {
-			t.Fatalf("replaced pendingUpdatePrivKey byte %d not zeroed: got %d", i, b)
-		}
-	}
-}
-
 func TestSetPathNodePrivKey_ZeroesReplacedValue(t *testing.T) {
 	t.Parallel()
 

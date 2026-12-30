@@ -14,8 +14,6 @@ import (
 	"github.com/thomas-vilte/mls-go/extensions"
 	"github.com/thomas-vilte/mls-go/framing"
 	"github.com/thomas-vilte/mls-go/keypackages"
-	"github.com/thomas-vilte/mls-go/schedule"
-	"github.com/thomas-vilte/mls-go/secrettree"
 	"github.com/thomas-vilte/mls-go/treesync"
 )
 
@@ -721,29 +719,14 @@ func newUpdateProposalTestMembers(t *testing.T) *updateProposalTestMembers {
 	return m
 }
 
-// joinUpdateProposalTestGroup joins user from welcome and aligns the joiner's epoch secrets with alice's, the
-// same alignment makeTwoMemberGroups applies, so commits and messages verify across members.
+// joinUpdateProposalTestGroup joins user from welcome and checks that it derives the epoch secrets of alice.
 func joinUpdateProposalTestGroup(t *testing.T, welcome *Welcome, aliceGroup *Group, user *testUser) *Group {
 	t.Helper()
 	joined, err := JoinFromWelcomeWithContext(t.Context(), welcome, user.kp, user.priv, nil)
 	if err != nil {
 		t.Fatalf("JoinFromWelcome: %v", err)
 	}
-	joined.epochSecrets = &schedule.EpochSecrets{
-		InitSecret:       aliceGroup.epochSecrets.InitSecret.Clone(),
-		SenderDataSecret: aliceGroup.epochSecrets.SenderDataSecret.Clone(),
-		EncryptionSecret: aliceGroup.epochSecrets.EncryptionSecret.Clone(),
-		ExporterSecret:   aliceGroup.epochSecrets.ExporterSecret.Clone(),
-		ExternalSecret:   aliceGroup.epochSecrets.ExternalSecret.Clone(),
-		ConfirmationKey:  aliceGroup.epochSecrets.ConfirmationKey.Clone(),
-		MembershipKey:    aliceGroup.epochSecrets.MembershipKey.Clone(),
-		ResumptionSecret: aliceGroup.epochSecrets.ResumptionSecret.Clone(),
-	}
-	joined.keySchedule = schedule.NewKeySchedule(joined.cipherSuite, joined.epochSecrets.InitSecret)
-	joined.secretTree, err = secrettree.NewTree(joined.epochSecrets.EncryptionSecret, joined.ratchetTree.NumLeaves, joined.cipherSuite)
-	if err != nil {
-		t.Fatalf("secrettree.NewTree(joiner): %v", err)
-	}
+	assertSameEpochSecrets(t, aliceGroup, joined)
 	return joined
 }
 
