@@ -57,6 +57,10 @@ Application messages may arrive out of order across epochs. What happens to a me
 - `CacheNone` (the default): the history of past epochs is not stored, because the secrets of an epoch are not kept on disk after a commit leaves it (RFC 9420 §9.2). The message fails with an error that wraps `group.ErrUnknownEpoch`.
 - `CacheAlways`: the group keeps the last five epochs in memory and decrypts the message. The history is lost when the process restarts.
 
+A late message can come from a member that was removed since then, and its leaf may belong to another member now. In the `ReceivedMessage`, `SenderIdentity` and `SenderLeafIdx` are those of the sender in `Epoch`, the epoch of the message. Do not pass the leaf index of a late message to `RemoveMemberByLeaf` or another call about the current members.
+
+The signature of a late message proves who sent it and in which epoch, not when it was written. If a message authorizes something, check that its sender is still a member that may do it.
+
 To avoid losing late messages with `CacheNone`, have the delivery service hand out a group's application messages before the commit that ends their epoch.
 
 ## Multiple Devices Per User
