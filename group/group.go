@@ -459,6 +459,7 @@ type epochState struct {
 	SenderDataSecret *ciphersuite.Secret
 	SecretTree       *secrettree.Tree
 	RatchetTree      *treesync.RatchetTree
+	Members          map[LeafNodeIndex]*Member
 	GroupContext     *GroupContext
 	CipherSuite      ciphersuite.CipherSuite
 }
@@ -470,35 +471,26 @@ const maxCachedEpochs = 5
 // secret is kept for resumption PSKs (RFC 9420 §8.6). Older ones are erased.
 const maxResumptionEpochs = 5
 
-// cacheOldEpoch saves an old epoch's decryption material into epochHistory so
-// out-of-order messages from that epoch can still be decrypted and verified
-// after the group advances.
-func (g *Group) cacheOldEpoch(
-	oldEpoch uint64,
-	oldEpochSecrets *schedule.EpochSecrets,
-	oldSecretTree *secrettree.Tree,
-	oldRatchetTree *treesync.RatchetTree,
-	oldGroupContext *GroupContext,
-	oldCipherSuite ciphersuite.CipherSuite,
-) {
-	if oldEpochSecrets == nil {
-		return
-	}
+// cacheOldEpoch saves the decryption material of the epoch that a commit ended into epochHistory, so
+// out-of-order messages from that epoch can still be decrypted and verified after the group advances.
+//
+// The tree, the members and the group context come from the snapshot taken before the commit. The ones in g
+// already have the commit applied: a sender that it removed is not in them, and a signature made with a key or
+// a GroupContext that it replaced does not verify against them.
+func (g *Group) cacheOldEpoch(old *commitSnapshot) {
 	if g.epochHistory == nil {
 		g.epochHistory = make(map[uint64]*epochState)
 	}
 
-	var historicalTree *treesync.RatchetTree
-	if oldRatchetTree != nil {
-		historicalTree = oldRatchetTree.Clone()
-	}
-
+	oldEpoch := old.epoch.AsUint64()
 	g.epochHistory[oldEpoch] = &epochState{
-		SenderDataSecret: oldEpochSecrets.SenderDataSecret,
-		SecretTree:       oldSecretTree,
-		RatchetTree:      historicalTree,
-		GroupContext:     oldGroupContext.Clone(),
-		CipherSuite:      oldCipherSuite,
+		SenderDataSecret: old.epochSecrets.SenderDataSecret,
+		SecretTree:       old.secretTree,
+		RatchetTree:      old.ratchetTree,
+		Members:          old.members,
+		// The snapshot shares the slices of the context, which GetGroupInfo gives to the application.
+		GroupContext: old.groupContext.Clone(),
+		CipherSuite:  g.cipherSuite,
 	}
 
 	// Evict entries that fall outside the retention window.
@@ -2399,8 +2391,8 @@ func (g *Group) atomicCommit(apply func() error) error {
 	return nil
 }
 
-// snapshotForCommit copies the state that a commit can change. The copies are used only if the commit
-// is rejected.
+// snapshotForCommit copies the state that a commit can change. If the commit is rejected, the copies replace the
+// state of the group. If it is accepted, the history keeps the ones that late messages need (cacheOldEpoch).
 func (g *Group) snapshotForCommit() *commitSnapshot {
 	g.pskMu.RLock()
 	cachedPsks := maps.Clone(g.cachedPsks)
@@ -2470,14 +2462,16 @@ func (s *commitSnapshot) restore(g *Group) {
 	g.state = s.state
 }
 
-// discard erases snapshot copies of path keys and retired epoch material after a successful commit.
-// The snapshot remains available for rollback until the commit succeeds.
+// discard moves the epoch that the commit ended into the history, and erases the snapshot copies of path keys
+// and the retired epoch material. It is called after a successful commit: the snapshot remains available for
+// rollback until then.
 func (s *commitSnapshot) discard(g *Group) {
 	zeroPathKeys(s.pathNodePrivKeys)
 	if s.epochSecrets == nil || s.epochSecrets == g.epochSecrets {
 		return
 	}
 
+	g.cacheOldEpoch(s)
 	// The history keeps the previous tree and sender data secret for late messages. Detach the tree's
 	// root before erasing the rest of the epoch secrets and the previous key schedule.
 	s.secretTree.Detach()
@@ -2843,13 +2837,6 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 	}
 
 	// Recompute TreeHash from treesync
-	oldEpoch := g.epoch.AsUint64()
-	oldEpochSecrets := g.epochSecrets
-	oldSecretTree := g.secretTree
-	oldRatchetTree := g.ratchetTree
-	oldGroupContext := g.groupContext.Clone()
-	oldCipherSuite := g.cipherSuite
-
 	treeHash := g.ratchetTree.TreeHash()
 
 	// Compute ConfirmedTranscriptHash nuevo
@@ -2888,10 +2875,6 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 	// Advance key schedule to new EpochSecrets
 	if stagedCommit.precomputedEpochSecrets != nil {
 		// Committer: use precomputed epoch secrets from Commit()
-
-		// Cache current epoch secrets for out-of-order decryption before replacing.
-		g.cacheOldEpoch(oldEpoch, oldEpochSecrets, oldSecretTree, oldRatchetTree, oldGroupContext, oldCipherSuite)
-
 		g.epochSecrets = stagedCommit.precomputedEpochSecrets
 	} else {
 		// Receiver: derive epoch secrets from init_secret of current epoch
@@ -2961,9 +2944,6 @@ func (g *Group) mergeCommit(stagedCommit *StagedCommit) error {
 				g.ownLeafIndex,
 			)
 		}
-
-		// Cache current epoch secrets for out-of-order decryption before replacing.
-		g.cacheOldEpoch(oldEpoch, oldEpochSecrets, oldSecretTree, oldRatchetTree, oldGroupContext, oldCipherSuite)
 
 		g.epochSecrets = newEpochSecrets
 	}
@@ -3657,6 +3637,34 @@ func (g *Group) applyRemoveProposal(remove *RemoveProposal) error {
 func (g *Group) GetMember(leafIndex LeafNodeIndex) (*Member, bool) {
 	member, ok := g.members[leafIndex]
 	return member, ok
+}
+
+// CredentialAtEpoch returns a copy of the credential that the member at leafIndex had in the given epoch, the
+// current one or one that the group still keeps for late messages. It reports false if the group does not have
+// that epoch or the leaf was empty in it.
+//
+// It names the sender of a message that ReceiveApplicationMessage returned, from the Epoch of the
+// PrivateMessage. GetMember looks in the current epoch, where that leaf may belong to someone else.
+func (g *Group) CredentialAtEpoch(epoch Epoch, leafIndex LeafNodeIndex) (*credentials.Credential, bool) {
+	members := g.members
+	if epoch != g.epoch {
+		old, ok := g.epochHistory[epoch.AsUint64()]
+		if !ok {
+			return nil, false
+		}
+		members = old.Members
+	}
+	// The credential is the one of the member list and not the one of the tree, which can differ from it in a
+	// state saved by an earlier version (see followLeafCredential).
+	member := members[leafIndex]
+	if member == nil || !member.Active || member.Credential == nil {
+		return nil, false
+	}
+	cred, err := credentials.UnmarshalCredential(member.Credential.Marshal())
+	if err != nil {
+		return nil, false
+	}
+	return cred, true
 }
 
 // GetMembers returns all active members.

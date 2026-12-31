@@ -293,6 +293,149 @@ func TestReceiveApplicationMessage_OldEpochUsesHistoricalContext(t *testing.T) {
 	}
 }
 
+// TestLateMessageUsesTheStateOfItsEpoch checks that a message of a past epoch is still accepted, and that its sender
+// is the member of that epoch, when the commit that ended the epoch removed the sender, gave its leaf to another
+// member, or changed something that the signature covers. The history had the tree and the GroupContext with that
+// commit applied.
+func TestLateMessageUsesTheStateOfItsEpoch(t *testing.T) {
+	const text = "late"
+	const bobLeaf, charlieLeaf = LeafNodeIndex(1), LeafNodeIndex(2)
+	remove := func(leaf LeafNodeIndex) func(*testing.T, *updateProposalTestMembers) {
+		return func(t *testing.T, m *updateProposalTestMembers) {
+			t.Helper()
+			if _, err := m.aliceGroup.RemoveMember(leaf); err != nil {
+				t.Fatalf("RemoveMember: %v", err)
+			}
+		}
+	}
+	deliverUpdate := func(t *testing.T, m *updateProposalTestMembers, leaf *treesync.LeafNodeData, priv *keypackages.KeyPackagePrivateKeys) {
+		t.Helper()
+		update, err := m.bobGroup.UpdateMember(leaf, priv)
+		if err != nil {
+			t.Fatalf("UpdateMember(bob): %v", err)
+		}
+		pm := signedProposalMessage(t, m.bobGroup, update, m.bob.sigPriv)
+		for _, g := range []*Group{m.aliceGroup, m.charlieGroup} {
+			if err := g.ProcessPublicMessage(pm); err != nil {
+				t.Fatalf("ProcessPublicMessage: %v", err)
+			}
+		}
+	}
+	tests := []struct {
+		name   string
+		sender LeafNodeIndex
+		stage  func(t *testing.T, m *updateProposalTestMembers) // proposes on alice's group
+	}{
+		{"the commit removes the sender", bobLeaf, remove(bobLeaf)},
+		// The tree gets smaller, so the leaf of the sender is outside the new one.
+		{"the commit removes the last leaf", charlieLeaf, remove(charlieLeaf)},
+		{"the commit gives the leaf to another member", bobLeaf, func(t *testing.T, m *updateProposalTestMembers) {
+			remove(bobLeaf)(t, m)
+			if _, err := m.aliceGroup.AddMember(newTestUser(t, "dave").kp); err != nil {
+				t.Fatalf("AddMember(dave): %v", err)
+			}
+		}},
+		{"the commit changes the group extensions", bobLeaf, func(_ *testing.T, m *updateProposalTestMembers) {
+			ext := []Extension{{Type: 0xF001, Data: []byte("x")}}
+			m.aliceGroup.proposals.AddProposal(NewGroupContextExtensionsProposal(ext), m.aliceGroup.ownLeafIndex)
+		}},
+		{"the commit changes the signature key of the sender", bobLeaf, func(t *testing.T, m *updateProposalTestMembers) {
+			leaf, priv := newLeafForUpdate(t, m.bobGroup, newTestUser(t, "bob").priv)
+			deliverUpdate(t, m, leaf, priv)
+		}},
+		{"the commit changes the credential of the sender", bobLeaf, func(t *testing.T, m *updateProposalTestMembers) {
+			leaf, priv := newLeafForUpdate(t, m.bobGroup, m.bob.priv)
+			leaf.Credential = credentials.NewBasicCredential([]byte("bob2"))
+			deliverUpdate(t, m, leaf, priv)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newUpdateProposalTestMembers(t)
+			senderGroup, sender, identity := m.bobGroup, m.bob, "bob"
+			receiverGroup := m.charlieGroup
+			if tt.sender == charlieLeaf {
+				senderGroup, sender, identity = m.charlieGroup, m.charlie, "charlie"
+				receiverGroup = m.bobGroup
+			}
+			epoch := m.aliceGroup.Epoch()
+			info, err := m.aliceGroup.GetGroupInfo(m.alice.sigPriv)
+			if err != nil {
+				t.Fatalf("GetGroupInfo: %v", err)
+			}
+			treeHash := info.GroupContext.TreeHash
+			late, err := senderGroup.SendMessage([]byte(text), sender.sigPriv)
+			if err != nil {
+				t.Fatalf("SendMessage: %v", err)
+			}
+			forged := tamperApplicationMessageSignature(t, senderGroup, late)
+
+			tt.stage(t, m)
+			sc, err := m.aliceGroup.Commit(m.alice.sigPriv, m.alice.sigPub, nil)
+			if err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			if err := receiverGroup.ProcessReceivedCommit(sc.AuthenticatedContent(), 0, receiverGroup.MyLeafEncryptionKey()); err != nil {
+				t.Fatalf("ProcessReceivedCommit: %v", err)
+			}
+			if err := m.aliceGroup.MergeCommit(sc); err != nil {
+				t.Fatalf("MergeCommit: %v", err)
+			}
+			assertSameEpochSecrets(t, m.aliceGroup, receiverGroup)
+			// The history does not share the context that the application got before the commit.
+			clear(treeHash)
+
+			for name, g := range map[string]*Group{"committer": m.aliceGroup, "receiver": receiverGroup} {
+				if _, _, _, err := g.ReceiveApplicationMessage(forged); err == nil {
+					t.Errorf("%s accepted a late message with an invalid signature", name)
+				}
+				got, _, leaf, err := g.ReceiveApplicationMessage(late)
+				if err != nil || string(got) != text || LeafNodeIndex(leaf) != tt.sender {
+					t.Errorf("%s: ReceiveApplicationMessage = %q from leaf %d, %v, want %q from leaf %d", name, got, leaf, err, text, tt.sender)
+				}
+				if _, _, _, err := g.ReceiveApplicationMessage(late); err == nil {
+					t.Errorf("%s accepted the late message twice", name)
+				}
+				cred, ok := g.CredentialAtEpoch(epoch, tt.sender)
+				if !ok || string(cred.Identity) != identity {
+					t.Errorf("%s: CredentialAtEpoch = %v, %v, want %s", name, cred, ok, identity)
+				}
+			}
+		})
+	}
+}
+
+// TestCredentialAtEpoch checks the epochs and leaves that CredentialAtEpoch does not know, and that the caller gets
+// a copy.
+func TestCredentialAtEpoch(t *testing.T) {
+	g, privKeys := newSingleMemberGroup(t, "alice")
+	const past, own = Epoch(0), LeafNodeIndex(0)
+	advanceEpoch(t, g, privKeys)
+
+	for _, epoch := range []Epoch{past, g.Epoch()} {
+		cred, ok := g.CredentialAtEpoch(epoch, own)
+		if !ok || string(cred.Identity) != "alice" {
+			t.Fatalf("epoch %d: CredentialAtEpoch = %v, %v, want alice", epoch, cred, ok)
+		}
+		cred.Identity[0] = 'X'
+		if cred, _ = g.CredentialAtEpoch(epoch, own); string(cred.Identity) != "alice" {
+			t.Errorf("epoch %d: the caller changed the credential of the group to %q", epoch, cred.Identity)
+		}
+		if _, ok := g.CredentialAtEpoch(epoch, own+1); ok {
+			t.Errorf("epoch %d: CredentialAtEpoch found a member in a leaf outside the tree", epoch)
+		}
+	}
+	if _, ok := g.CredentialAtEpoch(g.Epoch()+1, own); ok {
+		t.Error("CredentialAtEpoch found a member in a future epoch")
+	}
+	for range maxCachedEpochs {
+		advanceEpoch(t, g, privKeys)
+	}
+	if _, ok := g.CredentialAtEpoch(past, own); ok {
+		t.Error("CredentialAtEpoch found a member in an epoch that left the history")
+	}
+}
+
 func TestVerifyPublicMessage_NewMemberCommit_VerifiesSignature(t *testing.T) {
 	aliceGroup, _, alice, _ := makeTwoMemberGroups(t)
 	charlie := newTestUser(t, "charlie-new-member-commit")

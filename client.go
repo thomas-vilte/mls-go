@@ -238,7 +238,8 @@ const (
 	EventMemberRemoved
 	// EventEpochAdvanced is emitted after every commit that advances the group epoch.
 	EventEpochAdvanced
-	// EventMessageReceived is emitted when an application message is successfully decrypted.
+	// EventMessageReceived is emitted when an application message is successfully decrypted. The Epoch and the
+	// MemberIdentity of the event are those of the ReceivedMessage: the epoch of the message and its sender then.
 	EventMessageReceived
 	// EventSelfUpdated is emitted after a successful SelfUpdate commit.
 	EventSelfUpdated
@@ -481,8 +482,14 @@ func IsPendingProposals(err error) bool {
 type ReceivedMessage struct {
 	Plaintext         []byte
 	AuthenticatedData []byte
-	SenderIdentity    []byte
-	SenderLeafIdx     uint32
+	// SenderIdentity is the identity that the sender had in Epoch. The sender of a late message may have left the
+	// group since then.
+	SenderIdentity []byte
+	// SenderLeafIdx is the leaf of the sender in Epoch. If Epoch is not the current one, that leaf may be empty or
+	// belong to another member now.
+	SenderLeafIdx uint32
+	// Epoch is the epoch in which the message was sent.
+	Epoch uint64
 }
 
 // MemberInfo describes a single active member in an MLS group.
@@ -1469,9 +1476,10 @@ func (c *Client) ReceiveMessage(ctx context.Context, groupID, ciphertextBytes []
 	if err != nil {
 		return nil, fmt.Errorf("receiving message: %w", err)
 	}
-	member, ok := g.GetMember(group.LeafNodeIndex(senderLeafIdx))
-	if !ok || member == nil {
-		return nil, fmt.Errorf("sender %d not found in group", senderLeafIdx)
+	// A late message was sent by the member that had the leaf in its epoch, not by the one that has it now.
+	senderCredential, ok := g.CredentialAtEpoch(group.NewGroupEpoch(pm.Epoch), group.LeafNodeIndex(senderLeafIdx))
+	if !ok {
+		return nil, fmt.Errorf("sender %d not found in epoch %d", senderLeafIdx, pm.Epoch)
 	}
 	if err := c.persistGroup(ctx, g, entry); err != nil {
 		return nil, err
@@ -1479,13 +1487,14 @@ func (c *Client) ReceiveMessage(ctx context.Context, groupID, ciphertextBytes []
 	received := &ReceivedMessage{
 		Plaintext:         cloneBytes(plaintext),
 		AuthenticatedData: cloneBytes(authenticatedData),
-		SenderIdentity:    c.credentialIdentity(member.Credential),
+		SenderIdentity:    c.credentialIdentity(senderCredential),
 		SenderLeafIdx:     uint32(senderLeafIdx),
+		Epoch:             pm.Epoch,
 	}
 	c.emitEvent(GroupEvent{
 		Type:           EventMessageReceived,
 		GroupID:        g.ID().AsSlice(),
-		Epoch:          g.Epoch().AsUint64(),
+		Epoch:          received.Epoch,
 		MemberIdentity: received.SenderIdentity,
 	})
 	return received, nil

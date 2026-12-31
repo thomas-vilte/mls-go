@@ -334,6 +334,24 @@ func TestDivergentMemberEntryIsKept(t *testing.T) {
 		if got := memberIdentity(restored, bob.ownLeafIndex); got != "stale" {
 			t.Fatalf("restored member list has %q for bob's leaf, want the saved entry", got)
 		}
+
+		// The sender of a message is shown as in the member list, in the current epoch and in a past one.
+		epoch := restored.Epoch()
+		sc, err := restored.Commit(aliceSig, aliceSig.PublicKey(), nil)
+		if err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		for _, when := range []string{"current", "past"} {
+			cred, ok := restored.CredentialAtEpoch(epoch, bob.ownLeafIndex)
+			if !ok || string(cred.Identity) != "stale" {
+				t.Fatalf("CredentialAtEpoch(%s epoch) = %v, %v, want the saved entry", when, cred, ok)
+			}
+			if when == "current" {
+				if err := restored.MergeCommit(sc); err != nil {
+					t.Fatalf("MergeCommit: %v", err)
+				}
+			}
+		}
 	})
 
 	for _, tc := range []struct {

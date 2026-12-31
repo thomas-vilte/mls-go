@@ -263,6 +263,92 @@ func TestLateApplicationMessageDependsOnTheCacheStrategy(t *testing.T) {
 	}
 }
 
+// TestLateMessageNamesItsSender checks that a late message is attributed to the member that sent it when that member
+// was removed and another one has its leaf now. The Client looked for the sender among the current members, so the
+// message of carol was attributed to dave.
+func TestLateMessageNamesItsSender(t *testing.T) {
+	ctx := context.Background()
+	alice := newHandlerTestClient(t, "alice")
+	events := make(chan GroupEvent, 16)
+	bob := newHandlerTestClient(t, "bob", WithCacheStrategy(CacheAlways), WithEventHandler(func(e GroupEvent) { events <- e }))
+	gid, err := alice.CreateGroup(ctx)
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	keyPackage := func(c *Client) []byte {
+		t.Helper()
+		kp, err := c.FreshKeyPackageBytes(ctx)
+		if err != nil {
+			t.Fatalf("FreshKeyPackageBytes: %v", err)
+		}
+		return kp
+	}
+	_, welcome, err := alice.InviteMember(ctx, gid, keyPackage(bob))
+	if err != nil {
+		t.Fatalf("InviteMember(bob): %v", err)
+	}
+	if _, err := bob.JoinGroup(ctx, welcome); err != nil {
+		t.Fatalf("JoinGroup(bob): %v", err)
+	}
+	// Each commit of alice ends an epoch for bob.
+	deliver := func(commit []byte, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("commit of alice: %v", err)
+		}
+		if err := bob.ProcessCommit(ctx, gid, commit); err != nil {
+			t.Fatalf("ProcessCommit(bob): %v", err)
+		}
+	}
+	invite := func(c *Client) {
+		t.Helper()
+		commit, welcome, err := alice.InviteMember(ctx, gid, keyPackage(c))
+		deliver(commit, err)
+		if _, err := c.JoinGroup(ctx, welcome); err != nil {
+			t.Fatalf("JoinGroup: %v", err)
+		}
+	}
+
+	carol, dave := newHandlerTestClient(t, "carol"), newHandlerTestClient(t, "dave")
+	invite(carol)
+	first, err := carol.SendMessage(ctx, gid, []byte("first"))
+	if err != nil {
+		t.Fatalf("SendMessage(carol): %v", err)
+	}
+	const firstEpoch = 2
+	deliver(alice.SelfUpdate(ctx, gid))
+	deliver(alice.RemoveMember(ctx, gid, []byte("carol")))
+	invite(dave)
+	second, err := dave.SendMessage(ctx, gid, []byte("second"))
+	if err != nil {
+		t.Fatalf("SendMessage(dave): %v", err)
+	}
+
+	for _, want := range []struct {
+		msg            []byte
+		text, identity string
+		epoch          uint64
+	}{
+		{first, "first", "carol", firstEpoch},
+		{second, "second", "dave", firstEpoch + 3},
+	} {
+		got, err := bob.ReceiveMessage(ctx, gid, want.msg)
+		if err != nil {
+			t.Fatalf("ReceiveMessage(%s): %v", want.text, err)
+		}
+		if string(got.Plaintext) != want.text || string(got.SenderIdentity) != want.identity || got.Epoch != want.epoch {
+			t.Errorf("got %q from %s in epoch %d, want %q from %s in epoch %d",
+				got.Plaintext, got.SenderIdentity, got.Epoch, want.text, want.identity, want.epoch)
+		}
+		if got.SenderLeafIdx != 2 {
+			t.Errorf("%s: sender leaf = %d, want 2, which carol and dave had", want.text, got.SenderLeafIdx)
+		}
+		if e := awaitEventType(t, events, EventMessageReceived); string(e.MemberIdentity) != want.identity || e.Epoch != want.epoch {
+			t.Errorf("%s: event from %s in epoch %d, want %s in epoch %d", want.text, e.MemberIdentity, e.Epoch, want.identity, want.epoch)
+		}
+	}
+}
+
 // TestClientAppliesExternalResyncPolicyWhenLoadingGroups checks that the Client gives its resync policy and
 // padding size to the group every time it loads it, from storage or from the in-memory cache, even after the
 // policy was removed from the loaded group.
